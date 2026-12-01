@@ -852,7 +852,18 @@ test('O(depth) prompt analyzer short-circuits massive JSON arrays/nesting and ze
   assert.equal(hugeArrRes.status, 400);
   assert.equal((await hugeArrRes.json()).error.code, 'context_length_exceeded');
 
-  // 3. Deeply nested JSON (200 levels > MAX_PROMPT_TRAVERSAL_DEPTH 128) is rejected cleanly with 400
+  // 3. Massive flat JSON object (20,000 keys) short-circuits lazily via generator without Object.keys() allocation
+  const wideObj = {};
+  for (let i = 0; i < 20_000; i += 1) wideObj[`k${i}`] = 0;
+  const wideObjRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], wideObj }),
+  });
+  assert.equal(wideObjRes.status, 400);
+  assert.equal((await wideObjRes.json()).error.code, 'context_length_exceeded');
+
+  // 4. Deeply nested JSON (200 levels > MAX_PROMPT_TRAVERSAL_DEPTH 128) is rejected cleanly with 400
   let deep = 'leaf';
   for (let i = 0; i < 200; i += 1) deep = [deep];
   const deepRes = await fetch(`${origin}${chat}`, {

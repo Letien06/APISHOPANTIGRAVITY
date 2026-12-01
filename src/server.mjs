@@ -515,6 +515,12 @@ const OPAQUE_MEDIA_TYPES = new Set([
 
 const MAX_PROMPT_TRAVERSAL_DEPTH = 128;
 
+function* ownKeys(obj) {
+  for (const k in obj) {
+    if (Object.hasOwn(obj, k)) yield k;
+  }
+}
+
 function analyzePromptInput(body, maxInputTokens) {
   let rawBytes = 0;
   let containerCount = 0;
@@ -529,11 +535,9 @@ function analyzePromptInput(body, maxInputTokens) {
     exceededMaxInput: true,
   });
 
-  // O(depth) cursor stack: never allocates per-element stack entries for large arrays/objects
-  // and short-circuits immediately when rawBytes > maxInputTokens or node/depth limits are exceeded.
-  const rootKeys = Object.keys(body);
-  if (rootKeys.length > maxNodes) return exceeded();
-  const stack = [{ kind: 'object', value: body, keys: rootKeys, index: 0, isRoot: true }];
+  // Strict O(depth) traversal stack for both arrays (index cursor) and objects (lazy generator iterator):
+  // never allocates per-element arrays or Object.keys() lists and short-circuits on rawBytes/node/depth bounds.
+  const stack = [{ kind: 'object', value: body, iter: ownKeys(body), isRoot: true }];
 
   while (stack.length > 0) {
     const frame = stack[stack.length - 1];
@@ -551,12 +555,12 @@ function analyzePromptInput(body, maxInputTokens) {
       frame.index += 1;
       countKey = false;
     } else {
-      if (frame.index >= frame.keys.length) {
+      const next = frame.iter.next();
+      if (next.done) {
         stack.pop();
         continue;
       }
-      key = frame.keys[frame.index];
-      frame.index += 1;
+      key = next.value;
       value = frame.value[key];
       if (frame.isRoot) {
         if (OPAQUE_REFERENCE_KEYS.has(key) && value !== null && value !== undefined && value !== '' && value !== false) {
@@ -619,9 +623,7 @@ function analyzePromptInput(body, maxInputTokens) {
       if (typeof value.type === 'string' && OPAQUE_MEDIA_TYPES.has(value.type.toLowerCase())) {
         verifiable = false;
       }
-      const keys = Object.keys(value);
-      if (keys.length > maxNodes) return exceeded();
-      stack.push({ kind: 'object', value, keys, index: 0, isRoot: false });
+      stack.push({ kind: 'object', value, iter: ownKeys(value), isRoot: false });
     }
   }
 
