@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -797,12 +798,12 @@ test('CSRF origin protection, active-key slot reuse after disable, invite code e
     assert.equal(admCsrf.status, 403);
     assert.equal((await admCsrf.json()).error.code, 'csrf_rejected');
 
-    // Per-account rate limit blocks brute-force on admin even if CF-Connecting-IP rotates every request
+    // Per-(IP, account) rate limit blocks brute-force from an attacker IP without locking out another IP
     let sawRateLimit = false;
-    for (let i = 0; i < 16; i += 1) {
+    for (let i = 0; i < 8; i += 1) {
       const r = await fetch(`${adminOrigin}/admin/v1/login`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': `198.51.100.${i + 1}` },
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.55' },
         body: JSON.stringify({ username: 'admin', password: `wrong-${i}` }),
       });
       if (r.status === 429) {
@@ -811,6 +812,12 @@ test('CSRF origin protection, active-key slot reuse after disable, invite code e
       }
     }
     assert.equal(sawRateLimit, true);
+    const otherIpOk = await fetch(`${adminOrigin}/admin/v1/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.55' },
+      body: JSON.stringify({ username: 'admin', password: 'TestAdminPass@2026' }),
+    });
+    assert.equal(otherIpOk.status, 200);
   } finally {
     await closeServer(publicServer);
     await closeServer(adminServer);
@@ -1285,10 +1292,110 @@ test('Admin key governance, /usage no-GET-secret form, pre-body auth rate limit 
     assert.equal(revRes.status, 200);
     assert.equal((await fetch(`${adminOrigin}/admin/v1/users`, { headers: { Cookie: c1 } })).status, 401);
     assert.equal((await fetch(`${adminOrigin}/admin/v1/users`, { headers: { Cookie: c2 } })).status, 401);
+
+    // 6. Admin brute-force from IP A blocks IP A (429) without locking out valid admin password login from IP B (200)
+    let adminIpABlocked = false;
+    for (let i = 0; i < 8; i += 1) {
+      const r = await fetch(`${adminOrigin}/admin/v1/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: adminOrigin, 'CF-Connecting-IP': '198.51.100.77' },
+        body: JSON.stringify({ username: 'admin', password: `wrong-pass-${i}` }),
+      });
+      if (r.status === 429) {
+        adminIpABlocked = true;
+        break;
+      }
+    }
+    assert.equal(adminIpABlocked, true);
+    const adminFromIpB = await fetch(`${adminOrigin}/admin/v1/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: adminOrigin, 'CF-Connecting-IP': '203.0.113.88' },
+      body: JSON.stringify({ username: 'admin', password: 'TestAdminPass@2026' }),
+    });
+    assert.equal(adminFromIpB.status, 200);
   } finally {
     await closeServer(publicServer);
     await closeServer(adminServer);
     await closeServer(gateway);
     store.close();
+  }
+});
+
+test('trustCfConnectingIp=false ignores spoofed headers and frontend proxy aborts upstream when client disconnects after body', async () => {
+  // 1. Verify trustCfConnectingIp: false cannot be bypassed by rotating spoofed CF-Connecting-IP headers
+  const adminToken = 'test_admin_token_32_characters_minimum_0005';
+  const store = createStore(':memory:', { encryptionSecret: adminToken });
+  const gateway = createGateway({
+    config: {
+      adminToken,
+      adminUsername: 'admin',
+      adminPassword: 'TestAdminPass@2026',
+      routerApiKey: 'test_router_key',
+      routerOrigin: 'http://127.0.0.1:1',
+      models: new Map(),
+      upstreamTimeoutMs: 5_000,
+      maxBodyBytes: 65_536,
+      trustCfConnectingIp: false,
+    },
+    store,
+  });
+  const gatewayOrigin = await listenEphemeral(gateway);
+  try {
+    let hitRateLimit = false;
+    for (let i = 0; i < 18; i += 1) {
+      const r = await fetch(`${gatewayOrigin}/admin/v1/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': `198.51.100.${i + 1}`,
+        },
+        body: JSON.stringify({ username: 'admin', password: `bad-${i}` }),
+      });
+      if (r.status === 429) {
+        hitRateLimit = true;
+        break;
+      }
+    }
+    assert.equal(hitRateLimit, true);
+  } finally {
+    await closeServer(gateway);
+    store.close();
+  }
+
+  // 2. Verify proxyToGateway destroys upstream request when client disconnects AFTER sending the full request body
+  let upstreamArrived;
+  const upstreamArrivedPromise = new Promise((resolve) => { upstreamArrived = resolve; });
+  let upstreamAborted;
+  const upstreamAbortedPromise = new Promise((resolve) => { upstreamAborted = resolve; });
+
+  const slowGateway = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* consume full POST body */ }
+    res.on('close', () => upstreamAborted(true));
+    upstreamArrived();
+    // Hold response open indefinitely
+  });
+  const slowOrigin = await listenEphemeral(slowGateway);
+  const publicServer = createPublicFrontendServer({ gatewayOrigin: slowOrigin });
+  const publicOrigin = await listenEphemeral(publicServer);
+  try {
+    const abortCtrl = new AbortController();
+    const reqPromise = fetch(`${publicOrigin}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'slow', password: 'pw' }),
+      signal: abortCtrl.signal,
+    }).catch(() => null);
+    await upstreamArrivedPromise;
+    abortCtrl.abort();
+    await reqPromise;
+    const closedFast = await Promise.race([
+      upstreamAbortedPromise,
+      new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+    ]);
+    assert.equal(closedFast, true);
+  } finally {
+    slowGateway.closeAllConnections?.();
+    await closeServer(publicServer);
+    await closeServer(slowGateway);
   }
 });

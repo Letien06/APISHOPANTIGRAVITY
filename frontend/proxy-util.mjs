@@ -59,14 +59,22 @@ export function serveStaticAsset(res, filePath, contentType, cacheControl = 'no-
   res.end(body);
 }
 
+const TRUST_CF_CONNECTING_IP = String(process.env.TRUST_CF_CONNECTING_IP ?? 'true').trim().toLowerCase() !== 'false';
+
+function isLoopbackAddress(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 export function proxyToGateway(req, res, targetOrigin, pathAndSearch) {
   const target = new URL(pathAndSearch, targetOrigin);
   const transport = target.protocol === 'https:' ? httpsRequest : httpRequest;
+  const peerIsLoopback = isLoopbackAddress(String(req.socket?.remoteAddress || '').trim());
 
   const headers = {};
   for (const [key, value] of Object.entries(req.headers)) {
     const lower = key.toLowerCase();
     if (HOP_BY_HOP.has(lower) || value === undefined) continue;
+    if (lower === 'cf-connecting-ip' && (!TRUST_CF_CONNECTING_IP || !peerIsLoopback)) continue;
     headers[lower] = value;
   }
   headers.host = target.host;
@@ -74,6 +82,7 @@ export function proxyToGateway(req, res, targetOrigin, pathAndSearch) {
     headers['x-forwarded-host'] = req.headers.host;
   }
 
+  let upstreamResRef = null;
   const upstream = transport(
     {
       protocol: target.protocol,
@@ -84,6 +93,10 @@ export function proxyToGateway(req, res, targetOrigin, pathAndSearch) {
       headers,
     },
     (upstreamRes) => {
+      upstreamResRef = upstreamRes;
+      upstreamRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
       const responseHeaders = { ...SECURITY_HEADERS };
       for (const [key, value] of Object.entries(upstreamRes.headers)) {
         const lower = key.toLowerCase();
@@ -118,6 +131,13 @@ export function proxyToGateway(req, res, targetOrigin, pathAndSearch) {
     );
   });
 
-  req.on('aborted', () => upstream.destroy());
+  const abortUpstream = () => {
+    if (!upstream.destroyed) upstream.destroy();
+    if (upstreamResRef && !upstreamResRef.destroyed) upstreamResRef.destroy();
+  };
+  req.on('aborted', abortUpstream);
+  res.on('close', () => {
+    if (!res.writableFinished) abortUpstream();
+  });
   req.pipe(upstream);
 }

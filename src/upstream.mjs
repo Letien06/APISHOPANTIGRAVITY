@@ -340,12 +340,14 @@ export async function proxyInference({ res, url, key, body, signal, requestId, e
 
     const upstreamStatus = upstreamRes.statusCode ?? 502;
     if (upstreamStatus >= 300 && upstreamStatus < 400) {
-      upstreamRes.resume();
+      upstreamRes.on('error', () => {});
+      upstreamRes.destroy();
       sendError(res, 502, requestId);
       return { httpStatus: 502, status: 'upstream_error', inputTokens: null, outputTokens: null };
     }
     if (upstreamStatus < 200 || upstreamStatus >= 400) {
-      upstreamRes.resume();
+      upstreamRes.on('error', () => {});
+      upstreamRes.destroy();
       const rawRetryAfter = Array.isArray(upstreamRes.headers['retry-after'])
         ? upstreamRes.headers['retry-after'][0]
         : upstreamRes.headers['retry-after'];
@@ -406,5 +408,9 @@ export async function proxyInference({ res, url, key, body, signal, requestId, e
     return { httpStatus: status, status: 'transport_error', inputTokens: null, outputTokens: null };
   } finally {
     if (onStreamAbort) signal?.removeEventListener('abort', onStreamAbort);
+    if (upstreamRes && !upstreamRes.complete && !upstreamRes.destroyed) {
+      upstreamRes.on('error', () => {});
+      upstreamRes.destroy();
+    }
   }
 }

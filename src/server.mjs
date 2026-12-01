@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.mjs';
@@ -494,38 +495,91 @@ function inputCostWithCacheMicros(inputTokens, cachedTokens, inputRate, cachedRa
   return cost <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(cost) : null;
 }
 
-function estimateValueTokens(value, depth = 0) {
-  if (value === null || value === undefined || depth > 12) return 0;
-  if (typeof value === 'string') {
-    if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) return 1600;
-    return Math.ceil(value.length / 3);
+const NON_PROMPT_BODY_KEYS = new Set([
+  'model', 'stream', 'stream_options',
+  'max_tokens', 'max_completion_tokens', 'max_output_tokens',
+  'temperature', 'top_p', 'n', 'seed', 'user',
+  'presence_penalty', 'frequency_penalty', 'logprobs', 'top_logprobs',
+  'parallel_tool_calls', 'store', 'service_tier', 'truncation',
+  'reasoning_effort', 'modalities', 'prediction',
+]);
+const STANDARD_ENVELOPE_KEYS = new Set(['role', 'content', 'type', 'text', 'messages', 'input', 'name']);
+const OPAQUE_REFERENCE_KEYS = new Set([
+  'previous_response_id', 'conversation', 'file_id', 'file_url', 'file_data',
+  'image_url', 'input_image', 'input_audio', 'audio', 'video_url', 'document', 'container',
+]);
+const OPAQUE_MEDIA_TYPES = new Set([
+  'image_url', 'input_image', 'image', 'input_audio', 'audio',
+  'input_file', 'file', 'document', 'video', 'video_url',
+]);
+
+function analyzePromptInput(body) {
+  let rawBytes = 0;
+  let containerCount = 0;
+  let verifiable = true;
+  const stack = [];
+  for (const [k, v] of Object.entries(body)) {
+    if (OPAQUE_REFERENCE_KEYS.has(k) && v !== null && v !== undefined && v !== '' && v !== false) {
+      verifiable = false;
+      continue;
+    }
+    if (NON_PROMPT_BODY_KEYS.has(k)) continue;
+    stack.push([k, v, false]);
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return 2;
-  if (Array.isArray(value)) {
-    let total = 0;
-    for (const item of value) total += 4 + estimateValueTokens(item, depth + 1);
-    return total;
-  }
-  if (typeof value === 'object') {
-    let total = 4;
-    for (const [k, v] of Object.entries(value)) {
-      if (k === 'image_url' && typeof v === 'string' && /^https?:\/\//i.test(v)) {
-        total += 1600;
+  while (stack.length > 0) {
+    const [key, value, countKey] = stack.pop();
+    if (value === null || value === undefined) continue;
+    if (OPAQUE_REFERENCE_KEYS.has(key) && value !== '' && value !== false) {
+      verifiable = false;
+      continue;
+    }
+    if (typeof value === 'string') {
+      if (countKey && !STANDARD_ENVELOPE_KEYS.has(key)) {
+        rawBytes += Buffer.byteLength(key, 'utf8');
+      }
+      if (/^data:/i.test(value)) {
+        verifiable = false;
+        rawBytes += 3200;
         continue;
       }
-      total += 2 + estimateValueTokens(v, depth + 1);
+      if ((key === 'url' || key === 'image_url') && /^https?:\/\//i.test(value)) {
+        verifiable = false;
+        rawBytes += 3200;
+        continue;
+      }
+      // Byte-level BPE upper bound: every UTF-8 byte maps to at most 1 token in cl100k/o200k/Claude/Gemini tokenizers.
+      rawBytes += Buffer.byteLength(value, 'utf8');
+      continue;
     }
-    return total;
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      if (countKey && !STANDARD_ENVELOPE_KEYS.has(key)) {
+        rawBytes += Buffer.byteLength(key, 'utf8');
+      }
+      rawBytes += String(value).length;
+      continue;
+    }
+    if (Array.isArray(value)) {
+      containerCount += 1;
+      for (let i = value.length - 1; i >= 0; i -= 1) {
+        stack.push(['', value[i], false]);
+      }
+      continue;
+    }
+    if (typeof value === 'object') {
+      containerCount += 1;
+      if (typeof value.type === 'string' && OPAQUE_MEDIA_TYPES.has(value.type.toLowerCase())) {
+        verifiable = false;
+      }
+      for (const [k, v] of Object.entries(value)) {
+        stack.push([k, v, true]);
+      }
+    }
   }
-  return 0;
-}
-
-function estimatePromptTokens(body) {
-  let total = 12;
-  for (const field of ['messages', 'input', 'instructions', 'system', 'tools', 'functions']) {
-    if (body[field] !== undefined) total += estimateValueTokens(body[field]);
-  }
-  return Math.max(16, total);
+  // rawTokens is the strict payload byte bound enforced against model.maxInputTokens;
+  // budgetedTokens adds generous chat-template framing overhead for partial-wallet reservations.
+  const rawTokens = Math.max(1, rawBytes);
+  const budgetedTokens = rawTokens + 32 + containerCount * 8;
+  return { rawTokens, budgetedTokens, verifiable };
 }
 
 function inferenceBudget(body, endpoint, model) {
@@ -591,12 +645,17 @@ function keyError(code) {
   }
 }
 
+function isLoopbackAddress(addr) {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 function createAuthRateLimiter({
   windowMs = 5 * 60_000,
   maxIpAttempts = 30,
   maxPairFailures = 10,
   maxAccountFailures = 0,
   maxBuckets = 2000,
+  trustCfConnectingIp = true,
 } = {}) {
   const buckets = new Map();
 
@@ -635,8 +694,12 @@ function createAuthRateLimiter({
   }
 
   function getIp(req) {
-    const cfIp = String(req.headers['cf-connecting-ip'] ?? '').trim().slice(0, 64);
-    return cfIp || String(req.socket.remoteAddress || 'local').slice(0, 64);
+    const peer = String(req.socket?.remoteAddress || '').trim();
+    if (trustCfConnectingIp && isLoopbackAddress(peer)) {
+      const cfIp = String(req.headers['cf-connecting-ip'] ?? '').trim().slice(0, 64);
+      if (cfIp && isIP(cfIp)) return cfIp;
+    }
+    return peer.slice(0, 64) || 'local';
   }
 
   function hashedKey(prefix, raw) {
@@ -690,9 +753,10 @@ export function createGateway({ config, store }) {
   const authMaxBodyBytes = Math.min(config.maxBodyBytes ?? 16_384, 16_384);
   const notFound = () => new HttpError(404, 'not_found', 'Route or resource not found.');
   const running = new Set();
-  const checkAuthRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 30, maxPairFailures: 10, maxAccountFailures: 0 });
-  const checkAdminLoginRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 20, maxPairFailures: 10, maxAccountFailures: 15 });
-  const checkRedeemRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 25, maxPairFailures: 12, maxAccountFailures: 0 });
+  const trustCfConnectingIp = config.trustCfConnectingIp ?? true;
+  const checkAuthRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 30, maxPairFailures: 10, maxAccountFailures: 0, trustCfConnectingIp });
+  const checkAdminLoginRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 15, maxPairFailures: 6, maxAccountFailures: 0, trustCfConnectingIp });
+  const checkRedeemRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 25, maxPairFailures: 12, maxAccountFailures: 0, trustCfConnectingIp });
   const defaultUserQuotaMicros = config.defaultUserQuotaMicros ?? 0;
   const maxKeysPerUser = config.maxKeysPerUser ?? 5;
   const sessionTtlMs = config.sessionTtlMs ?? 7 * 24 * 3_600_000;
@@ -1141,13 +1205,26 @@ export function createGateway({ config, store }) {
     if (!model) throw new HttpError(404, 'model_not_found', 'Use a model ID listed at /v1/models.');
     if (key.models !== null && !key.models.includes(body.model)) throw keyError('model_forbidden');
     const budget = inferenceBudget(body, endpoint, model);
+    const prompt = analyzePromptInput(body);
+    if (prompt.rawTokens > model.maxInputTokens) {
+      throw new HttpError(
+        400,
+        'context_length_exceeded',
+        `Request input exceeds the configured maxInputTokens (${model.maxInputTokens}) for ${model.id}.`,
+      );
+    }
     if (res.destroyed) return;
-    // Conservatively estimate incoming prompt cost so partial-wallet bounded reservations never lose money on large inputs.
-    const estimatedInputTokens = estimatePromptTokens(body);
-    const estimatedInputCostMicros = costMicros(estimatedInputTokens, model.inputMicrosPerMillion) ?? budget.inputReservedMicros;
+    // Only allow partial-wallet bounded reservations when input tokens have a verifiable byte-level upper bound.
+    // Opaque inputs (images, audio, PDFs, previous_response_id, file_id) must cover full worst-case projectedCost.
+    const rawUpperInputCost = costMicros(prompt.budgetedTokens, model.inputMicrosPerMillion);
+    const upperBoundInputCost = rawUpperInputCost === null
+      ? budget.inputReservedMicros
+      : Math.min(budget.inputReservedMicros, rawUpperInputCost);
     const minOutputSlice = Math.min(budget.outputTokens, 256);
     const minOutputCost = costMicros(minOutputSlice * budget.choices, model.outputMicrosPerMillion) ?? 50_000;
-    const minReserveMicros = Math.max(50_000, estimatedInputCostMicros + minOutputCost);
+    const minReserveMicros = prompt.verifiable
+      ? Math.max(50_000, upperBoundInputCost + minOutputCost)
+      : null;
     const job = store.reserve({
       keyId: key.id, model: model.id, endpoint,
       inputReservedMicros: budget.inputReservedMicros,
@@ -1160,30 +1237,46 @@ export function createGateway({ config, store }) {
       inputReservedMicros: job.inputReservedMicros ?? budget.inputReservedMicros,
       outputReservedMicros: job.outputReservedMicros ?? budget.outputReservedMicros,
     };
-    // When bounded reservation is lower than worst-case projected cost, subtract estimated input cost FIRST
+    // When bounded reservation is lower than worst-case projected cost, subtract the provable input upper bound FIRST
     // and clamp upstream output tokens strictly to the remaining affordable budget.
     const actualReserve = effectiveBudget.inputReservedMicros + effectiveBudget.outputReservedMicros;
     const projectedCost = budget.inputReservedMicros + budget.outputReservedMicros;
     if (actualReserve < projectedCost) {
-      const remainingForOutput = Math.max(0, actualReserve - estimatedInputCostMicros);
-      const maxAffordableOutput = Number(
-        (BigInt(remainingForOutput) * 1_000_000n) / (BigInt(model.outputMicrosPerMillion) * BigInt(budget.choices)),
-      );
-      if (maxAffordableOutput >= 1 && maxAffordableOutput < budget.outputTokens) {
+      const remainingForOutput = actualReserve - upperBoundInputCost;
+      const maxAffordableOutput = remainingForOutput > 0
+        ? Number((BigInt(remainingForOutput) * 1_000_000n) / (BigInt(model.outputMicrosPerMillion) * BigInt(budget.choices)))
+        : 0;
+      if (maxAffordableOutput < 1) {
+        store.settle(job.id, {
+          httpStatus: 429, status: 'upstream_error', inputTokens: null, outputTokens: null,
+          cachedTokens: null, inputCostMicros: 0, outputCostMicros: 0, estimated: false,
+        });
+        throw keyError('quota_exceeded');
+      }
+      if (maxAffordableOutput < budget.outputTokens) {
         body[budget.field] = maxAffordableOutput;
       }
     }
 
+    const clientAbort = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort(new Error('Downstream client disconnected'));
+      }
+    };
+    res.on('close', onClientClose);
     let observation;
     try {
       observation = await proxyInference({
         res, requestId, endpoint, body, url: new URL(endpoint, config.routerOrigin),
-        key: config.routerApiKey, signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+        key: config.routerApiKey,
+        signal: AbortSignal.any([AbortSignal.timeout(config.upstreamTimeoutMs), clientAbort.signal]),
       });
     } catch (error) {
       observation = { httpStatus: null, status: 'transport_error', inputTokens: null, outputTokens: null };
       throw error;
     } finally {
+      res.off('close', onClientClose);
       store.settle(job.id, accounting(observation, model, effectiveBudget));
     }
     if (!res.writableEnded && !res.destroyed) res.end();
@@ -1286,6 +1379,15 @@ function start() {
     encryptionSecret: config.keyVaultSecret ?? config.adminToken,
     previousEncryptionSecret: config.keyVaultPreviousSecret ?? null,
   });
+  if (config.keyVaultUsingAdminTokenFallback) {
+    console.warn('SECURITY WARNING: KEY_VAULT_SECRET is not set; falling back to ADMIN_TOKEN for API key vault encryption.');
+  }
+  if (store.migrationSummary?.legacyKeysHardened > 0) {
+    console.info(`Hardened ${store.migrationSummary.legacyKeysHardened} legacy restricted user key(s) under admin governance.`);
+  }
+  if (store.migrationSummary?.vaultKeysReencrypted > 0) {
+    console.info(`Re-encrypted ${store.migrationSummary.vaultKeysReencrypted} API key secret(s) onto KEY_VAULT_SECRET.`);
+  }
   const server = createGateway({ config, store });
   server.on('error', (error) => {
     console.error('Gateway listener failed', error.code);

@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createGateway } from '../src/server.mjs';
 import { createStore } from '../src/store.mjs';
@@ -507,7 +508,7 @@ test('upstream timeout before response headers returns 504 cleanly without crash
   await new Promise((r) => setTimeout(r, 100));
 });
 
-test('vault secret rotation preserves key decryption and admin credential change invalidates old sessions immediately', () => {
+test('vault secret rotation auto-reencrypts legacy keys and admin credential change invalidates old sessions immediately', () => {
   const dir = mkdtempSync(join(tmpdir(), 'vault-rotate-'));
   const dbPath = join(dir, 'test.sqlite');
   let store = createStore(dbPath, { encryptionSecret: 'vault-secret-v1-0123456789' });
@@ -518,18 +519,242 @@ test('vault secret rotation preserves key decryption and admin credential change
     assert.equal(store.hasAdminSession(oldAdminSess, 'fp-cred-v1'), true);
     store.close();
 
-    // Reopen with rotated vault secret + previous secret fallback and changed admin credential fingerprint
+    // Reopen with rotated vault secret + previous secret fallback -> auto re-encrypts all legacy secrets in SQLite
     store = createStore(dbPath, {
       encryptionSecret: 'vault-secret-v2-abcdefghij',
       previousEncryptionSecret: 'vault-secret-v1-0123456789',
     });
+    assert.equal(store.migrationSummary.vaultKeysReencrypted, 1);
     assert.equal(store.revealKeySecret(created.id), created.key);
     // Changing admin password/token invalidates old session immediately
     assert.equal(store.hasAdminSession(oldAdminSess, 'fp-cred-v2'), false);
     assert.equal(store.hasAdminSession(oldAdminSess, 'fp-cred-v1'), false);
+    store.close();
+
+    // Reopen a THIRD time WITHOUT previousEncryptionSecret -> key MUST still decrypt using only v2!
+    store = createStore(dbPath, { encryptionSecret: 'vault-secret-v2-abcdefghij' });
+    assert.equal(store.migrationSummary.vaultKeysReencrypted, 0);
+    assert.equal(store.revealKeySecret(created.id), created.key);
   } finally {
     store.close();
     for (const filename of readdirSync(dir)) rmSync(join(dir, filename));
     rmdirSync(dir);
   }
+});
+
+test('input upper bound enforces maxInputTokens, rejects opaque partial reserves, and settles overages from available balance', async (t) => {
+  const calls = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const parsed = JSON.parse(Buffer.concat(chunks));
+    calls.push(parsed);
+    if (parsed.user === 'overage') {
+      return respond(res, { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 12, completion_tokens: 11 } });
+    }
+    return respond(res, { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 20, completion_tokens: 5 } });
+  });
+  const routerOrigin = await listen(upstream);
+  const store = createStore(':memory:');
+  const opus = {
+    id: 'claude-opus-5-5',
+    inputMicrosPerMillion: 128_000_000,
+    outputMicrosPerMillion: 640_000_000,
+    maxInputTokens: 20_000,
+    maxOutputTokens: 32_768,
+    chatOutputLimitField: 'max_tokens',
+  };
+  const smallModel = {
+    id: 'ag/small',
+    inputMicrosPerMillion: 2_000_000,
+    outputMicrosPerMillion: 3_000_000,
+    maxInputTokens: 10,
+    maxOutputTokens: 10,
+    chatOutputLimitField: 'max_tokens',
+  };
+  const gateway = createGateway({
+    config: {
+      adminToken, routerApiKey, routerOrigin, upstreamTimeoutMs: 5_000, maxBodyBytes: 2_000_000,
+      models: new Map([[opus.id, opus], [smallModel.id, smallModel]]),
+    },
+    store,
+  });
+  const origin = await listen(gateway);
+  t.after(async () => {
+    await Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    await gateway.waitForRequests();
+    store.close();
+  });
+
+  const starter = store.createKey({ name: 'Starter', quotaMicros: 1_000_000, models: null });
+  const whale = store.createKey({ name: 'Whale', quotaMicros: 50_000_000, models: null });
+  const post = (key, body, path = chat) => fetch(`${origin}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  // 1. Prompt exceeding model.maxInputTokens (20,000) is rejected with 400 context_length_exceeded BEFORE upstream
+  const tooLong = await post(whale.key, { model: opus.id, messages: [{ role: 'user', content: 'a'.repeat(21_000) }] });
+  assert.equal(tooLong.status, 400);
+  assert.equal((await tooLong.json()).error.code, 'context_length_exceeded');
+  assert.equal(calls.length, 0);
+
+  // 2. Adversarial multi-byte UTF-8 emoji prompt (2,500 emojis = 10,000 UTF-8 bytes -> $1.28 upper bound > $1.00 wallet) -> 429
+  const emojiRes = await post(starter.key, { model: opus.id, messages: [{ role: 'user', content: '😀'.repeat(2500) }] });
+  assert.equal(emojiRes.status, 429);
+  assert.equal(calls.length, 0);
+
+  // 3. Opaque inputs (object image_url, data URI, previous_response_id) cannot use partial reservation on $1 wallet -> 429
+  const imgObjRes = await post(starter.key, {
+    model: opus.id,
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/big.png' } }] }],
+  });
+  assert.equal(imgObjRes.status, 429);
+
+  const prevRespRes = await post(starter.key, {
+    model: opus.id,
+    previous_response_id: 'resp_server_hidden_context',
+    input: 'continue',
+  }, '/v1/responses');
+  assert.equal(prevRespRes.status, 429);
+
+  const dataUriRes = await post(starter.key, {
+    model: opus.id,
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }],
+  });
+  assert.equal(dataUriRes.status, 429);
+  assert.equal(calls.length, 0);
+
+  // Whale wallet covering full worst-case projectedCost CAN send opaque image_url -> 200
+  const whaleImgRes = await post(whale.key, {
+    model: opus.id,
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/big.png' } }] }],
+  });
+  assert.equal(whaleImgRes.status, 200);
+  assert.equal(calls.length, 1);
+
+  // 4. Settlement overage collection: wallet has 200 micros, full projected reserve is 50 micros, upstream reports 57 micros -> collects 57!
+  const overageKey = store.createKey({ name: 'Overage', quotaMicros: 200, models: null });
+  const overageRes = await post(overageKey.key, { model: smallModel.id, user: 'overage', messages: [{ role: 'user', content: 'hi' }] });
+  assert.equal(overageRes.status, 200);
+  const afterOverage = store.getKey(overageKey.id);
+  assert.equal(afterOverage.usedMicros, 57);
+  assert.equal(afterOverage.remainingMicros, 143);
+});
+
+test('legacy SQLite database migration locks pre-existing user key restrictions fail-closed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-mig-'));
+  const dbPath = join(dir, 'legacy.sqlite');
+  // Create a pre-governance SQLite schema (PRAGMA user_version = 0, no admin_revoked/admin_models/admin_expires_at columns)
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.exec(`
+    CREATE TABLE gateway_users (
+      id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL, quota_micros INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE gateway_keys (
+      id TEXT PRIMARY KEY, user_id TEXT REFERENCES gateway_users(id), name TEXT NOT NULL,
+      secret_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+      expires_at TEXT, models TEXT NOT NULL, quota_micros INTEGER NOT NULL,
+      used_micros INTEGER NOT NULL DEFAULT 0, reserved_micros INTEGER NOT NULL DEFAULT 0,
+      request_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+    ) STRICT;
+  `);
+  rawDb.prepare(`INSERT INTO gateway_users VALUES ('u1', 'legacyuser', 'legacy@example.com', 'scrypt$00$00', 1000000, 1, '2026-01-01T00:00:00Z')`).run();
+  rawDb.prepare(`INSERT INTO gateway_keys VALUES ('k_rev', 'u1', 'Revoked', 'h1', 'gw_11111111', 0, NULL, 'null', 0, 0, 0, 0, '2026-01-01T00:00:00Z')`).run();
+  rawDb.prepare(`INSERT INTO gateway_keys VALUES ('k_mod', 'u1', 'ModelLim', 'h2', 'gw_22222222', 1, NULL, '["ag/test"]', 0, 0, 0, 0, '2026-01-01T00:00:00Z')`).run();
+  rawDb.prepare(`INSERT INTO gateway_keys VALUES ('k_exp', 'u1', 'ExpLim', 'h3', 'gw_33333333', 1, '2026-12-31T00:00:00.000Z', 'null', 0, 0, 0, 0, '2026-01-01T00:00:00Z')`).run();
+  rawDb.close();
+
+  const store = createStore(dbPath, { encryptionSecret: 'vault-legacy-mig-0123456789' });
+  try {
+    assert.equal(store.migrationSummary.legacyKeysHardened, 3);
+    assert.throws(() => store.updateUserKey('u1', 'k_rev', { enabled: true }, 5), (e) => e.code === 'admin_key_locked');
+    assert.throws(() => store.updateUserKey('u1', 'k_mod', { models: null }, 5), (e) => e.code === 'admin_policy_violation');
+    assert.throws(() => store.updateUserKey('u1', 'k_exp', { expiresAt: null }, 5), (e) => e.code === 'admin_policy_violation');
+
+    // New user key disabled AFTER upgrade is NOT admin-revoked and CAN be re-enabled by owner
+    const freshKey = store.createUserKey('u1', { name: 'Fresh', models: null, expiresAt: null }, 5);
+    assert.equal(store.disableUserKey('u1', freshKey.id), true);
+    const reenabled = store.updateUserKey('u1', freshKey.id, { enabled: true }, 5);
+    assert.equal(reenabled.enabled, true);
+  } finally {
+    store.close();
+    for (const filename of readdirSync(dir)) rmSync(join(dir, filename));
+    rmdirSync(dir);
+  }
+});
+
+test('hung upstream error body socket is destroyed immediately and client disconnect aborts upstream inference', async (t) => {
+  let errorSocketClosed;
+  const errorSocketClosedPromise = new Promise((resolve) => { errorSocketClosed = resolve; });
+  let stallRequestClosed;
+  const stallRequestClosedPromise = new Promise((resolve) => { stallRequestClosed = resolve; });
+  let stallRequestArrived;
+  const stallRequestArrivedPromise = new Promise((resolve) => { stallRequestArrived = resolve; });
+
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (body.user === 'hung-error') {
+      res.on('close', () => errorSocketClosed(true));
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      // Intentionally keep the error response body open indefinitely
+      return;
+    }
+    res.on('close', () => stallRequestClosed(true));
+    stallRequestArrived();
+    // Intentionally stall inference until aborted
+  });
+  const routerOrigin = await listen(upstream);
+  const store = createStore(':memory:');
+  const gateway = createGateway({
+    config: {
+      adminToken, routerApiKey, routerOrigin, upstreamTimeoutMs: 10_000, maxBodyBytes: 65_536,
+      models: new Map([[model, { id: model, inputMicrosPerMillion: 2_000_000, outputMicrosPerMillion: 3_000_000, maxInputTokens: 100, maxOutputTokens: 100 }]]),
+    },
+    store,
+  });
+  const origin = await listen(gateway);
+  t.after(async () => {
+    upstream.closeAllConnections?.();
+    await Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    await gateway.waitForRequests();
+    store.close();
+  });
+
+  const created = store.createKey({ name: 'SocketKey', quotaMicros: 1_000_000, models: null });
+
+  // 1. Upstream sends 500 headers and leaves body open -> gateway returns 500 AND immediately destroys upstream socket
+  const errRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${created.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, user: 'hung-error', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(errRes.status, 500);
+  const errClosedFast = await Promise.race([
+    errorSocketClosedPromise,
+    new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+  ]);
+  assert.equal(errClosedFast, true);
+
+  // 2. Client sends full body then disconnects mid-inference -> gateway aborts upstream immediately
+  const abortCtrl = new AbortController();
+  const stalledFetch = fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${created.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, user: 'stall', messages: [{ role: 'user', content: 'hi' }] }),
+    signal: abortCtrl.signal,
+  }).catch(() => null);
+  await stallRequestArrivedPromise;
+  abortCtrl.abort();
+  await stalledFetch;
+  const stallClosedFast = await Promise.race([
+    stallRequestClosedPromise,
+    new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+  ]);
+  assert.equal(stallClosedFast, true);
 });

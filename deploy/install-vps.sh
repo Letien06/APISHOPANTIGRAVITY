@@ -71,8 +71,9 @@ fi
 
 if [[ ! -s .env ]]; then
   admin_token=$(openssl rand -hex 32)
-  (umask 077; printf 'PORT=20129\nADMIN_TOKEN=%s\nROUTER_API_KEY=%s\n' "$admin_token" "$router_key" > .env)
-  unset admin_token
+  key_vault_secret=$(openssl rand -hex 32)
+  (umask 077; printf 'PORT=20129\nADMIN_TOKEN=%s\nKEY_VAULT_SECRET=%s\nROUTER_API_KEY=%s\nDEFAULT_USER_QUOTA_MICROS=0\n' "$admin_token" "$key_vault_secret" "$router_key" > .env)
+  unset admin_token key_vault_secret
 fi
 unset router_key catalog
 

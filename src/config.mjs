@@ -92,12 +92,14 @@ export function loadConfig(env = process.env) {
   const adminPassword = typeof env.ADMIN_PASSWORD === 'string' && env.ADMIN_PASSWORD.length >= 6
     ? env.ADMIN_PASSWORD
     : null;
-  const keyVaultSecret = typeof env.KEY_VAULT_SECRET === 'string' && env.KEY_VAULT_SECRET.trim()
+  const hasExplicitKeyVaultSecret = typeof env.KEY_VAULT_SECRET === 'string' && Boolean(env.KEY_VAULT_SECRET.trim());
+  const keyVaultSecret = hasExplicitKeyVaultSecret
     ? secret(env.KEY_VAULT_SECRET.trim(), 'KEY_VAULT_SECRET', 16)
     : adminToken;
   const keyVaultPreviousSecret = typeof env.KEY_VAULT_PREVIOUS_SECRET === 'string' && env.KEY_VAULT_PREVIOUS_SECRET.trim()
     ? secret(env.KEY_VAULT_PREVIOUS_SECRET.trim(), 'KEY_VAULT_PREVIOUS_SECRET', 16)
     : null;
+  const trustCfConnectingIp = String(env.TRUST_CF_CONNECTING_IP ?? 'true').trim().toLowerCase() !== 'false';
 
   const databasePath = env.DB_PATH ?? './data/gateway.sqlite';
   const backupDir = typeof env.BACKUP_DIR === 'string' && env.BACKUP_DIR.trim()
@@ -112,6 +114,8 @@ export function loadConfig(env = process.env) {
     adminPassword,
     keyVaultSecret,
     keyVaultPreviousSecret,
+    keyVaultUsingAdminTokenFallback: !hasExplicitKeyVaultSecret,
+    trustCfConnectingIp,
     routerApiKey,
     routerOrigin: upstreamOrigin(env.ROUTER_BASE_URL ?? 'http://127.0.0.1:20128'),
     databasePath,

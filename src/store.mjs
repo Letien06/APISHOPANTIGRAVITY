@@ -162,6 +162,11 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
   }
 
   try {
+    const hadExistingKeysTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_keys'").get(),
+    )
+    const schemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+
     db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
@@ -291,6 +296,27 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
     }
     db.exec('CREATE INDEX IF NOT EXISTS gateway_keys_user ON gateway_keys(user_id)')
 
+    // One-time fail-closed backfill for pre-governance SQLite databases:
+    // Lock any pre-existing disabled, model-restricted, or expiry-restricted user keys under admin governance
+    // so legacy admin restrictions cannot be bypassed by users after upgrading.
+    let legacyKeysHardened = 0
+    if (hadExistingKeysTable && schemaVersion < 2) {
+      legacyKeysHardened = transaction(() => {
+        const res = db.prepare(`
+          UPDATE gateway_keys
+          SET admin_revoked = CASE WHEN enabled = 0 THEN 1 ELSE admin_revoked END,
+              admin_models = CASE WHEN admin_models IS NULL AND models != 'null' THEN models ELSE admin_models END,
+              admin_expires_at = CASE WHEN admin_expires_at IS NULL AND expires_at IS NOT NULL THEN expires_at ELSE admin_expires_at END
+          WHERE user_id IS NOT NULL
+            AND (enabled = 0 OR models != 'null' OR expires_at IS NOT NULL)
+        `).run()
+        return Number(res.changes ?? 0)
+      })
+    }
+    if (schemaVersion < 2) {
+      db.exec('PRAGMA user_version = 2')
+    }
+
     const getKeyRow = db.prepare('SELECT * FROM gateway_keys WHERE id = ?')
     const listKeyRows = db.prepare('SELECT * FROM gateway_keys ORDER BY created_at DESC, id DESC')
     const listUserKeyRows = db.prepare('SELECT * FROM gateway_keys WHERE user_id = ? ORDER BY created_at DESC, id DESC')
@@ -322,10 +348,15 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
       UPDATE gateway_keys SET reserved_micros = reserved_micros - ?, used_micros = used_micros + ?
       WHERE id = ?
     `)
+    const getPendingRequest = db.prepare(`
+      SELECT id, key_id, input_reserved_micros, output_reserved_micros
+      FROM gateway_requests
+      WHERE id = ? AND status = 'pending'
+    `)
     const completeRequest = db.prepare(`
       UPDATE gateway_requests SET http_status = ?, status = ?, input_tokens = ?, output_tokens = ?, cached_tokens = ?,
         input_cost_micros = ?, output_cost_micros = ?,
-        charged_micros = MIN(? + ?, input_reserved_micros + output_reserved_micros),
+        charged_micros = ?,
         estimated = ?, finished_at = ?
       WHERE id = ? AND status = 'pending'
       RETURNING key_id, input_reserved_micros, output_reserved_micros, charged_micros
@@ -553,9 +584,34 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
       if (hasStaleRequests.get(now)) transaction(() => recoverStale(now))
     }
 
+    function rotateVaultSecrets() {
+      if (!vaultKey || !previousVaultKey || encryptionSecret === previousEncryptionSecret) {
+        return { reencrypted: 0 }
+      }
+      return transaction(() => {
+        const rows = db.prepare('SELECT id, encrypted_secret FROM gateway_keys WHERE encrypted_secret IS NOT NULL').all()
+        const updateSecret = db.prepare('UPDATE gateway_keys SET encrypted_secret = ? WHERE id = ?')
+        let reencrypted = 0
+        for (const row of rows) {
+          if (decryptSecret(row.encrypted_secret, vaultKey) !== null) continue
+          const plain = decryptSecret(row.encrypted_secret, previousVaultKey)
+          if (plain === null) continue
+          updateSecret.run(encryptSecret(plain, vaultKey), row.id)
+          reencrypted += 1
+        }
+        return { reencrypted }
+      })
+    }
+
     recoverBeforeRead()
+    const vaultRotation = rotateVaultSecrets()
 
     return {
+      migrationSummary: {
+        legacyKeysHardened,
+        vaultKeysReencrypted: vaultRotation.reencrypted,
+      },
+      rotateVaultSecrets,
       close() {
         db.close()
       },
@@ -651,9 +707,29 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
       },
       settle(id, { httpStatus, status, inputTokens, outputTokens, cachedTokens = null, inputCostMicros, outputCostMicros, estimated }) {
         return transaction(() => {
+          const pending = getPendingRequest.get(id)
+          if (!pending) return
+          const reserved = pending.input_reserved_micros + pending.output_reserved_micros
+          const actualCost = Math.max(0, inputCostMicros + outputCostMicros)
+          // Collect full actual upstream cost up to this reservation PLUS any unreserved wallet balance,
+          // while strictly preventing negative wallets or stealing other active concurrent reservations.
+          let extraAvailable = 0
+          if (actualCost > reserved) {
+            const keyRow = getKeyRow.get(pending.key_id)
+            if (keyRow?.user_id) {
+              const owner = getUserById.get(keyRow.user_id)
+              const agg = userKeyAggregates.get(keyRow.user_id)
+              if (owner) {
+                extraAvailable = Math.max(0, owner.quota_micros - Number(agg?.used_micros ?? 0) - Number(agg?.reserved_micros ?? 0))
+              }
+            } else if (keyRow) {
+              extraAvailable = Math.max(0, keyRow.quota_micros - keyRow.used_micros - keyRow.reserved_micros)
+            }
+          }
+          const charged = Math.min(actualCost, reserved + extraAvailable)
           const row = completeRequest.get(
             httpStatus ?? null, status, inputTokens ?? null, outputTokens ?? null, cachedTokens ?? null,
-            inputCostMicros, outputCostMicros, inputCostMicros, outputCostMicros,
+            inputCostMicros, outputCostMicros, charged,
             Number(Boolean(estimated)), nowIso(), id,
           )
           if (row) {
