@@ -46,10 +46,11 @@ const STORE_ERROR_STATUS = {
 };
 
 class HttpError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, { closeConnection = false } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.closeConnection = closeConnection;
   }
 }
 
@@ -128,7 +129,60 @@ function badInput(message) {
   return new HttpError(400, 'invalid_request', message);
 }
 
-async function readObject(req, maxBytes) {
+const DEFAULT_MAX_JSON_DEPTH = 128;
+const DEFAULT_MAX_JSON_STRUCTURAL_TOKENS = 32_768;
+
+// O(1)-memory streaming JSON structural guard executed on raw TCP chunks BEFORE Buffer.concat and JSON.parse.
+// Bounds nesting depth and total structural tokens ('{', '[', ',', ':') outside strings so adversarial JSON
+// bombs (e.g. millions of array items or object keys) are rejected mid-stream before V8 allocates parsed objects.
+function createJsonStreamGuard({
+  maxDepth = DEFAULT_MAX_JSON_DEPTH,
+  maxStructuralTokens = DEFAULT_MAX_JSON_STRUCTURAL_TOKENS,
+} = {}) {
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let structuralTokens = 0;
+  return {
+    push(chunk) {
+      for (let i = 0; i < chunk.length; i += 1) {
+        const b = chunk[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (b === 0x5c) { // '\'
+            escaped = true;
+          } else if (b === 0x22) { // '"'
+            inString = false;
+          }
+          continue;
+        }
+        if (b === 0x22) { // '"'
+          inString = true;
+          continue;
+        }
+        if (b === 0x7b || b === 0x5b) { // '{' or '['
+          depth += 1;
+          structuralTokens += 1;
+          if (depth > maxDepth) return 'depth';
+          if (structuralTokens > maxStructuralTokens) return 'structural';
+        } else if (b === 0x7d || b === 0x5d) { // '}' or ']'
+          if (depth > 0) depth -= 1;
+        } else if (b === 0x2c || b === 0x3a) { // ',' or ':'
+          structuralTokens += 1;
+          if (structuralTokens > maxStructuralTokens) return 'structural';
+        }
+      }
+      return null;
+    },
+  };
+}
+
+async function readObject(req, maxBytes, {
+  maxDepth = DEFAULT_MAX_JSON_DEPTH,
+  maxStructuralTokens = DEFAULT_MAX_JSON_STRUCTURAL_TOKENS,
+  complexityErrorCode = 'invalid_request',
+} = {}) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
     req.resume();
     throw new HttpError(415, 'unsupported_media_type', 'Send a JSON request body.');
@@ -140,13 +194,36 @@ async function readObject(req, maxBytes) {
   }
   let bytes = 0;
   const chunks = [];
+  let structuralViolation = null;
+  const guard = createJsonStreamGuard({ maxDepth, maxStructuralTokens });
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
     if (bytes > maxBytes) {
+      chunks.length = 0;
       req.resume();
       throw tooLarge();
     }
+    if (structuralViolation) {
+      // Discard remaining bytes within maxBytes in O(1) memory so HTTP/1.1 framing stays clean
+      // without ECONNRESET and without retaining buffers or invoking JSON.parse.
+      continue;
+    }
+    const violation = guard.push(chunk);
+    if (violation) {
+      structuralViolation = violation;
+      chunks.length = 0;
+      continue;
+    }
     chunks.push(chunk);
+  }
+  if (structuralViolation) {
+    throw new HttpError(
+      400,
+      complexityErrorCode,
+      structuralViolation === 'depth'
+        ? `JSON nesting depth exceeds maximum limit (${maxDepth}).`
+        : `JSON structural complexity exceeds maximum limit (${maxStructuralTokens} tokens).`,
+    );
   }
   let value;
   try {
@@ -1261,10 +1338,14 @@ export function createGateway({ config, store }) {
   async function inference(req, res, key, endpoint, requestId) {
     // Reject zero-balance keys before buffering/parsing large inference bodies or traversing JSON prompts.
     if (key.remainingMicros <= 0) {
-      res.setHeader('connection', 'close');
+      req.resume();
       throw keyError('quota_exceeded');
     }
-    const body = await readObject(req, config.maxBodyBytes);
+    const body = await readObject(req, config.maxBodyBytes, {
+      maxDepth: config.maxJsonDepth ?? DEFAULT_MAX_JSON_DEPTH,
+      maxStructuralTokens: config.maxJsonStructuralTokens ?? DEFAULT_MAX_JSON_STRUCTURAL_TOKENS,
+      complexityErrorCode: 'context_length_exceeded',
+    });
     const model = config.models.get(body.model);
     if (!model) throw new HttpError(404, 'model_not_found', 'Use a model ID listed at /v1/models.');
     if (key.models !== null && !key.models.includes(body.model)) throw keyError('model_forbidden');
@@ -1414,6 +1495,9 @@ export function createGateway({ config, store }) {
       if (mappedStatus === 500) console.error('Gateway request failed', { requestId, code: error.code ?? 'internal_error' });
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) return res.destroy();
+      if (error instanceof HttpError && error.closeConnection) {
+        res.setHeader('connection', 'close');
+      }
       json(res, mappedStatus, { error: {
         type: mappedStatus === 429 ? 'rate_limit_error' : mappedStatus >= 500 ? 'server_error' : 'invalid_request_error',
         code: mappedStatus === 500 ? 'internal_error' : error.code,

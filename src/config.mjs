@@ -125,6 +125,13 @@ export function loadConfig(env = process.env) {
     models: readModels(env.MODELS_FILE ?? './models.json'),
     upstreamTimeoutMs: integer(env.UPSTREAM_TIMEOUT_MS ?? '600000', 'UPSTREAM_TIMEOUT_MS', 1000, 600_000),
     maxBodyBytes: integer(env.MAX_BODY_BYTES ?? '16777216', 'MAX_BODY_BYTES', 1024, 52_428_800),
+    maxJsonDepth: integer(env.MAX_JSON_DEPTH ?? '128', 'MAX_JSON_DEPTH', 16, 512),
+    maxJsonStructuralTokens: integer(
+      env.MAX_JSON_STRUCTURAL_TOKENS ?? '32768',
+      'MAX_JSON_STRUCTURAL_TOKENS',
+      256,
+      500_000,
+    ),
     defaultUserQuotaMicros: integer(
       env.DEFAULT_USER_QUOTA_MICROS ?? '0',
       'DEFAULT_USER_QUOTA_MICROS',

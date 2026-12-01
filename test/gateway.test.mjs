@@ -359,7 +359,10 @@ test('bounded reservation clamps upstream output tokens to wallet balance and bl
   });
   const origin = await listen(gateway);
   t.after(async () => {
-    await Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    const closing = Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    gateway.closeIdleConnections?.();
+    upstream.closeIdleConnections?.();
+    await closing;
     await gateway.waitForRequests();
     store.close();
   });
@@ -581,7 +584,10 @@ test('input upper bound enforces maxInputTokens, rejects opaque partial reserves
   });
   const origin = await listen(gateway);
   t.after(async () => {
-    await Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    const closing = Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    gateway.closeIdleConnections?.();
+    upstream.closeIdleConnections?.();
+    await closing;
     await gateway.waitForRequests();
     store.close();
   });
@@ -809,30 +815,34 @@ test('GET /admin/v1/vault/status verifies 100% primary decryptability and flags 
   assert.equal(store.revealKeySecret(k1.id), k1.key);
 });
 
-test('O(depth) prompt analyzer short-circuits massive JSON arrays/nesting and zero-balance keys reject before body read', async (t) => {
+test('streaming JSON structural guard rejects object/array/depth bombs before JSON.parse with bounded memory and zero-balance keys reject before body read', async (t) => {
   let upstreamCalls = 0;
   const upstream = createServer((_req, res) => {
     upstreamCalls += 1;
-    respond(res, { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
+    respond(res, { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
   const routerOrigin = await listen(upstream);
   const store = createStore(':memory:');
   const gateway = createGateway({
     config: {
-      adminToken, routerApiKey, routerOrigin, upstreamTimeoutMs: 5_000, maxBodyBytes: 2_000_000,
-      models: new Map([[model, { id: model, inputMicrosPerMillion: 2_000_000, outputMicrosPerMillion: 3_000_000, maxInputTokens: 2000, maxOutputTokens: 100 }]]),
+      adminToken, routerApiKey, routerOrigin, upstreamTimeoutMs: 5_000, maxBodyBytes: 8_000_000,
+      maxJsonDepth: 128, maxJsonStructuralTokens: 32_768,
+      models: new Map([[model, { id: model, inputMicrosPerMillion: 2_000_000, outputMicrosPerMillion: 3_000_000, maxInputTokens: 100_000, maxOutputTokens: 100 }]]),
     },
     store,
   });
   const origin = await listen(gateway);
   t.after(async () => {
-    await Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    const closing = Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    gateway.closeIdleConnections?.();
+    upstream.closeIdleConnections?.();
+    await closing;
     await gateway.waitForRequests();
     store.close();
   });
 
   const zeroKey = store.createKey({ name: 'Zero', quotaMicros: 0, models: null });
-  const richKey = store.createKey({ name: 'Rich', quotaMicros: 10_000_000, models: null });
+  const richKey = store.createKey({ name: 'Rich', quotaMicros: 100_000_000, models: null });
 
   // 1. Zero-balance key is rejected with 429 BEFORE body size check / JSON parsing / traversal
   const zeroRes = await fetch(`${origin}${chat}`, {
@@ -843,7 +853,16 @@ test('O(depth) prompt analyzer short-circuits massive JSON arrays/nesting and ze
   assert.equal(zeroRes.status, 429);
   assert.equal((await zeroRes.json()).error.code, 'quota_exceeded');
 
-  // 2. Massive JSON array (100,000 elements) short-circuits in O(1)/O(depth) with 400 context_length_exceeded
+  // 2. Valid large text prompt (60 KB string inside few structural tokens) succeeds cleanly -> 200
+  const validLarge = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello world! '.repeat(4500) }] }),
+  });
+  assert.equal(validLarge.status, 200);
+  assert.equal(upstreamCalls, 1);
+
+  // 3. Massive JSON array (100,000 elements) rejected mid-stream before JSON.parse -> 400 context_length_exceeded
   const hugeArrRes = await fetch(`${origin}${chat}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
@@ -852,18 +871,45 @@ test('O(depth) prompt analyzer short-circuits massive JSON arrays/nesting and ze
   assert.equal(hugeArrRes.status, 400);
   assert.equal((await hugeArrRes.json()).error.code, 'context_length_exceeded');
 
-  // 3. Massive flat JSON object (20,000 keys) short-circuits lazily via generator without Object.keys() allocation
-  const wideObj = {};
-  for (let i = 0; i < 20_000; i += 1) wideObj[`k${i}`] = 0;
+  // 4. Proof JSON.parse is NEVER reached on a 40,000-key object bomb:
+  //    Appending syntactically INVALID JSON at the tail STILL triggers structural guard ('context_length_exceeded')
+  //    instead of JSON.parse syntax error ('invalid_request').
+  const parts = ['{"model":"ag/test","messages":[{"role":"user","content":"hi"}],"wide":{'];
+  for (let i = 0; i < 40_000; i += 1) {
+    parts.push(i === 0 ? `"k${i}":0` : `,"k${i}":0`);
+  }
+  parts.push('} INVALID_TRAILING_JSON');
+  const rawInvalidTailBomb = parts.join('');
   const wideObjRes = await fetch(`${origin}${chat}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], wideObj }),
+    body: rawInvalidTailBomb,
   });
   assert.equal(wideObjRes.status, 400);
   assert.equal((await wideObjRes.json()).error.code, 'context_length_exceeded');
 
-  // 4. Deeply nested JSON (200 levels > MAX_PROMPT_TRAVERSAL_DEPTH 128) is rejected cleanly with 400
+  // 5. Peak heap measurement on a ~4 MB adversarial 350,000-key JSON object bomb:
+  //    Streaming structural guard aborts after ~16,384 keys (~180 KB), avoiding V8 object-graph amplification.
+  const bombParts = ['{"model":"ag/test","messages":[{"role":"user","content":"hi"}],"bomb":{'];
+  for (let i = 0; i < 350_000; i += 1) {
+    bombParts.push(i === 0 ? `"k${i}":0` : `,"k${i}":0`);
+  }
+  bombParts.push('}}');
+  const bombPayload = Buffer.from(bombParts.join(''), 'utf8');
+  assert.ok(bombPayload.length > 3_500_000, `expected >3.5MB bomb, got ${bombPayload.length}`);
+  const heapBefore = process.memoryUsage().heapUsed;
+  const bombRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
+    body: bombPayload,
+  });
+  const heapAfter = process.memoryUsage().heapUsed;
+  assert.equal(bombRes.status, 400);
+  assert.equal((await bombRes.json()).error.code, 'context_length_exceeded');
+  const heapDeltaMb = (heapAfter - heapBefore) / (1024 * 1024);
+  assert.ok(heapDeltaMb < 32, `expected bounded heap delta <32MB on 4MB object bomb, measured ${heapDeltaMb.toFixed(2)}MB`);
+
+  // 6. Deeply nested JSON (200 levels > maxJsonDepth 128) rejected mid-stream -> 400 context_length_exceeded
   let deep = 'leaf';
   for (let i = 0; i < 200; i += 1) deep = [deep];
   const deepRes = await fetch(`${origin}${chat}`, {
@@ -873,5 +919,5 @@ test('O(depth) prompt analyzer short-circuits massive JSON arrays/nesting and ze
   });
   assert.equal(deepRes.status, 400);
   assert.equal((await deepRes.json()).error.code, 'context_length_exceeded');
-  assert.equal(upstreamCalls, 0);
+  assert.equal(upstreamCalls, 1);
 });
