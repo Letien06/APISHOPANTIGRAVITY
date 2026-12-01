@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { proxyToGateway, sendNotFound, serveStaticAsset } from './proxy-util.mjs';
+import { parseRequestUrl, proxyToGateway, sendBadRequest, sendNotFound, serveStaticAsset } from './proxy-util.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ADMIN_DIR = join(__dirname, 'admin');
@@ -26,7 +26,7 @@ const STATIC_ROUTES = new Map([
 ]);
 
 function isAllowedAdminApi(method, pathname) {
-  if (pathname === '/admin/v1/login' || pathname === '/admin/v1/logout') return method === 'POST';
+  if (pathname === '/admin/v1/login' || pathname === '/admin/v1/logout' || pathname === '/admin/v1/sessions/revoke-all') return method === 'POST';
   if (pathname === '/admin/v1/models') return method === 'GET';
   if (pathname === '/admin/v1/analytics') return method === 'GET';
   if (pathname === '/admin/v1/transactions') return method === 'GET';
@@ -59,7 +59,8 @@ export function createAdminFrontendServer({ gatewayOrigin = 'http://127.0.0.1:20
   const origin = new URL(gatewayOrigin).origin;
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    const url = parseRequestUrl(req);
+    if (!url) return sendBadRequest(res);
     const { pathname, search } = url;
 
     if (req.method === 'GET' && STATIC_ROUTES.has(pathname)) {

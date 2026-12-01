@@ -377,9 +377,18 @@ test('bounded reservation clamps upstream output tokens to wallet balance and bl
   assert.equal((await postChat(dust.key)).status, 429);
   assert.equal(calls.length, 0);
 
-  // $1.00 starter wallet succeeds and upstream max_tokens is clamped to 1562 ($1.00 / $640 per 1M)
+  // $1.00 starter wallet with short prompt succeeds and subtracts estimated input cost before clamping output tokens
   assert.equal((await postChat(starter.key)).status, 200);
-  assert.equal(calls[0].max_tokens, 1562);
+  assert.ok(calls[0].max_tokens >= 1500 && calls[0].max_tokens < 1562, `expected input-adjusted clamp, got ${calls[0].max_tokens}`);
+
+  // $1.00 starter wallet with huge prompt (~10K tokens -> ~$1.28 input cost > remaining balance) is rejected before upstream
+  const bigPromptRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${starter.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: opus.id, messages: [{ role: 'user', content: 'x'.repeat(30_000) }] }),
+  });
+  assert.equal(bigPromptRes.status, 429);
+  assert.equal(calls.length, 1);
 
   // $50.00 wallet covers worst-case reservation -> keeps full 32768 output limit
   assert.equal((await postChat(whale.key)).status, 200);
@@ -464,4 +473,63 @@ test('gateway configures 10+ minute requestTimeout, serves CORS preflight for /v
   });
   assert.equal(badType.status, 415);
   assert.equal((await badType.json()).error.code, 'unsupported_media_type');
+});
+
+test('upstream timeout before response headers returns 504 cleanly without crashing Node', async (t) => {
+  const stalled = createServer((_req, _res) => {
+    // Deliberately stall without sending response headers
+  });
+  const routerOrigin = await listen(stalled);
+  const store = createStore(':memory:');
+  const gateway = createGateway({
+    config: {
+      adminToken, routerApiKey, routerOrigin, upstreamTimeoutMs: 80, maxBodyBytes: 65_536,
+      models: new Map([[model, { id: model, inputMicrosPerMillion: 2_000_000, outputMicrosPerMillion: 3_000_000, maxInputTokens: 100, maxOutputTokens: 100 }]]),
+    },
+    store,
+  });
+  const origin = await listen(gateway);
+  t.after(async () => {
+    stalled.closeAllConnections?.();
+    await Promise.all([gateway, stalled].map((s) => new Promise((r) => s.close(r))));
+    await gateway.waitForRequests();
+    store.close();
+  });
+
+  const created = store.createKey({ name: 'TimeoutKey', quotaMicros: 100_000, models: null });
+  const res = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${created.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'stall' }] }),
+  });
+  assert.equal(res.status, 504);
+  // Allow async nextTick error events on destroyed upstream socket to flush safely without uncaughtException
+  await new Promise((r) => setTimeout(r, 100));
+});
+
+test('vault secret rotation preserves key decryption and admin credential change invalidates old sessions immediately', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-rotate-'));
+  const dbPath = join(dir, 'test.sqlite');
+  let store = createStore(dbPath, { encryptionSecret: 'vault-secret-v1-0123456789' });
+  try {
+    const created = store.createKey({ name: 'VaultKey', quotaMicros: 1000, models: null });
+    assert.equal(store.revealKeySecret(created.id), created.key);
+    const oldAdminSess = store.createAdminSession(60_000, 'fp-cred-v1');
+    assert.equal(store.hasAdminSession(oldAdminSess, 'fp-cred-v1'), true);
+    store.close();
+
+    // Reopen with rotated vault secret + previous secret fallback and changed admin credential fingerprint
+    store = createStore(dbPath, {
+      encryptionSecret: 'vault-secret-v2-abcdefghij',
+      previousEncryptionSecret: 'vault-secret-v1-0123456789',
+    });
+    assert.equal(store.revealKeySecret(created.id), created.key);
+    // Changing admin password/token invalidates old session immediately
+    assert.equal(store.hasAdminSession(oldAdminSess, 'fp-cred-v2'), false);
+    assert.equal(store.hasAdminSession(oldAdminSess, 'fp-cred-v1'), false);
+  } finally {
+    store.close();
+    for (const filename of readdirSync(dir)) rmSync(join(dir, filename));
+    rmdirSync(dir);
+  }
 });

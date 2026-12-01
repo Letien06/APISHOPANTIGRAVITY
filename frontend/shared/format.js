@@ -51,6 +51,8 @@ export const ERROR_MESSAGES = {
   email_taken: 'Email này đã được đăng ký tài khoản.',
   invalid_credentials: 'Tên đăng nhập/email hoặc mật khẩu không đúng.',
   account_disabled: 'Tài khoản này đã bị vô hiệu hóa bởi quản trị viên.',
+  admin_key_locked: 'Khóa này đã bị quản trị viên thu hồi nên bạn không thể tự bật lại.',
+  admin_policy_violation: 'Thao tác vượt quá giới hạn model hoặc hạn dùng do quản trị viên đặt cho khóa này.',
   session_required: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
   invalid_invite_code: 'Mã mời không hợp lệ hoặc bị thiếu.',
   rate_limited: 'Quá nhiều lượt thử xác thực. Vui lòng chờ vài phút rồi thử lại.',

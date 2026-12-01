@@ -271,6 +271,7 @@ function openUpstreamRequest(url, { key, streaming, payload, signal }) {
       },
       (upstreamRes) => {
         if (settled) {
+          upstreamRes.on('error', () => {});
           upstreamRes.destroy();
           return;
         }
@@ -282,12 +283,13 @@ function openUpstreamRequest(url, { key, streaming, payload, signal }) {
 
     function onAbort() {
       const err = signal?.reason ?? new Error('Upstream request aborted');
-      req.destroy(err);
       if (!settled) {
         settled = true;
         cleanup();
         reject(err);
       }
+      // Keep the 'error' listener attached on req until close so async error emitted by req.destroy(err) never crashes Node.
+      req.destroy(err);
     }
 
     function onError(err) {
@@ -300,7 +302,6 @@ function openUpstreamRequest(url, { key, streaming, payload, signal }) {
 
     function cleanup() {
       signal?.removeEventListener('abort', onAbort);
-      req.off('error', onError);
     }
 
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -331,7 +332,10 @@ export async function proxyInference({ res, url, key, body, signal, requestId, e
   try {
     const opened = await openUpstreamRequest(url, { key, streaming, payload, signal });
     upstreamRes = opened.upstreamRes;
-    onStreamAbort = () => upstreamRes?.destroy(signal?.reason ?? new Error('Upstream request aborted'));
+    onStreamAbort = () => {
+      upstreamRes?.on('error', () => {});
+      upstreamRes?.destroy(signal?.reason ?? new Error('Upstream request aborted'));
+    };
     signal?.addEventListener('abort', onStreamAbort, { once: true });
 
     const upstreamStatus = upstreamRes.statusCode ?? 502;

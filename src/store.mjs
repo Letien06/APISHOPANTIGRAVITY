@@ -38,6 +38,13 @@ function decryptSecret(payload, vaultKey) {
   }
 }
 
+function decryptSecretWithFallback(payload, primaryKey, fallbackKey) {
+  const first = decryptSecret(payload, primaryKey)
+  if (first !== null) return first
+  if (fallbackKey) return decryptSecret(payload, fallbackKey)
+  return null
+}
+
 function hashPassword(password) {
   const salt = randomBytes(16).toString('hex')
   const derived = scryptSync(password, salt, 64).toString('hex')
@@ -137,9 +144,10 @@ function formatBackupStamp(ms) {
   return `${y}${m}${d}-${hh}${mm}${ss}`
 }
 
-export function createStore(databasePath, { encryptionSecret = null } = {}) {
+export function createStore(databasePath, { encryptionSecret = null, previousEncryptionSecret = null } = {}) {
   const db = new DatabaseSync(databasePath)
   const vaultKey = deriveVaultKey(encryptionSecret)
+  const previousVaultKey = deriveVaultKey(previousEncryptionSecret)
 
   function transaction(operation) {
     db.exec('BEGIN IMMEDIATE')
@@ -177,6 +185,7 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
       CREATE TABLE IF NOT EXISTS admin_sessions (
         token_hash TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL,
+        cred_fingerprint TEXT,
         created_at TEXT NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS gateway_keys (
@@ -187,8 +196,11 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
         encrypted_secret TEXT,
         key_prefix TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        admin_revoked INTEGER NOT NULL DEFAULT 0 CHECK (admin_revoked IN (0, 1)),
         expires_at TEXT,
+        admin_expires_at TEXT,
         models TEXT NOT NULL,
+        admin_models TEXT,
         quota_micros INTEGER NOT NULL CHECK (quota_micros >= 0),
         used_micros INTEGER NOT NULL DEFAULT 0 CHECK (used_micros >= 0),
         reserved_micros INTEGER NOT NULL DEFAULT 0 CHECK (reserved_micros >= 0),
@@ -260,6 +272,19 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
     if (!keyColumns.some((col) => col.name === 'encrypted_secret')) {
       db.exec('ALTER TABLE gateway_keys ADD COLUMN encrypted_secret TEXT')
     }
+    if (!keyColumns.some((col) => col.name === 'admin_revoked')) {
+      db.exec('ALTER TABLE gateway_keys ADD COLUMN admin_revoked INTEGER NOT NULL DEFAULT 0 CHECK (admin_revoked IN (0, 1))')
+    }
+    if (!keyColumns.some((col) => col.name === 'admin_expires_at')) {
+      db.exec('ALTER TABLE gateway_keys ADD COLUMN admin_expires_at TEXT')
+    }
+    if (!keyColumns.some((col) => col.name === 'admin_models')) {
+      db.exec('ALTER TABLE gateway_keys ADD COLUMN admin_models TEXT')
+    }
+    const adminSessColumns = db.prepare('PRAGMA table_info(admin_sessions)').all()
+    if (!adminSessColumns.some((col) => col.name === 'cred_fingerprint')) {
+      db.exec('ALTER TABLE admin_sessions ADD COLUMN cred_fingerprint TEXT')
+    }
     const reqColumns = db.prepare('PRAGMA table_info(gateway_requests)').all()
     if (!reqColumns.some((col) => col.name === 'cached_tokens')) {
       db.exec('ALTER TABLE gateway_requests ADD COLUMN cached_tokens INTEGER')
@@ -276,6 +301,12 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
     `)
     const writeKey = db.prepare(`
       UPDATE gateway_keys SET name = ?, quota_micros = ?, expires_at = ?, models = ?, enabled = ?
+      WHERE id = ? RETURNING *
+    `)
+    const writeKeyAdmin = db.prepare(`
+      UPDATE gateway_keys
+      SET name = ?, quota_micros = ?, expires_at = ?, models = ?, enabled = ?,
+          admin_revoked = ?, admin_expires_at = ?, admin_models = ?
       WHERE id = ? RETURNING *
     `)
     const insertRequest = db.prepare(`
@@ -382,7 +413,7 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
     const userKeyAggregates = db.prepare(`
       SELECT
         COUNT(*) AS key_count,
-        COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) AS active_key_count,
+        COALESCE(SUM(CASE WHEN enabled = 1 AND admin_revoked = 0 THEN 1 ELSE 0 END), 0) AS active_key_count,
         COALESCE(SUM(used_micros), 0) AS used_micros,
         COALESCE(SUM(reserved_micros), 0) AS reserved_micros,
         COALESCE(SUM(request_count), 0) AS request_count
@@ -402,10 +433,11 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
     const removeUserSessions = db.prepare('DELETE FROM gateway_sessions WHERE user_id = ?')
     const purgeExpiredSessions = db.prepare('DELETE FROM gateway_sessions WHERE expires_at <= ?')
     const insertAdminSession = db.prepare(`
-      INSERT INTO admin_sessions (token_hash, expires_at, created_at) VALUES (?, ?, ?)
+      INSERT INTO admin_sessions (token_hash, expires_at, cred_fingerprint, created_at) VALUES (?, ?, ?, ?)
     `)
-    const findAdminSession = db.prepare('SELECT expires_at FROM admin_sessions WHERE token_hash = ?')
+    const findAdminSession = db.prepare('SELECT expires_at, cred_fingerprint FROM admin_sessions WHERE token_hash = ?')
     const removeAdminSession = db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?')
+    const removeAllAdminSessions = db.prepare('DELETE FROM admin_sessions')
     const purgeExpiredAdminSessions = db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?')
 
     function getUserWallet(userId) {
@@ -426,22 +458,45 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
       }
     }
 
+    function effectiveModels(row) {
+      const userModels = JSON.parse(row.models)
+      const adminModels = row.admin_models ? JSON.parse(row.admin_models) : null
+      if (adminModels === null) return userModels
+      if (userModels === null) return adminModels
+      const adminSet = new Set(adminModels)
+      return userModels.filter((m) => adminSet.has(m))
+    }
+
+    function effectiveExpiresAt(row) {
+      if (!row.admin_expires_at) return row.expires_at
+      if (!row.expires_at) return row.admin_expires_at
+      return Date.parse(row.admin_expires_at) < Date.parse(row.expires_at)
+        ? row.admin_expires_at
+        : row.expires_at
+    }
+
     function summarize(row) {
       if (!row) return null
+      const adminRevoked = Boolean(row.admin_revoked)
+      const adminModels = row.admin_models ? JSON.parse(row.admin_models) : null
+      const adminExpiresAt = row.admin_expires_at ?? null
       const base = {
         id: row.id,
         name: row.name,
         keyPrefix: row.key_prefix,
-        enabled: Boolean(row.enabled),
-        expiresAt: row.expires_at,
-        models: JSON.parse(row.models),
+        enabled: Boolean(row.enabled) && !adminRevoked,
+        adminRevoked,
+        adminModels,
+        adminExpiresAt,
+        expiresAt: effectiveExpiresAt(row),
+        models: effectiveModels(row),
         quotaMicros: row.quota_micros,
         usedMicros: row.used_micros,
         reservedMicros: row.reserved_micros,
         remainingMicros: Math.max(0, row.quota_micros - row.used_micros - row.reserved_micros),
         requestCount: row.request_count,
         createdAt: row.created_at,
-        canCopy: Boolean(row.encrypted_secret && vaultKey),
+        canCopy: Boolean(row.encrypted_secret && (vaultKey || previousVaultKey)),
       }
       if (row.user_id) {
         const wallet = getUserWallet(row.user_id)
@@ -455,9 +510,9 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
             remainingMicros: wallet.remainingMicros,
             accountUsedMicros: wallet.usedMicros,
             accountReservedMicros: wallet.reservedMicros,
-            keyEnabled: Boolean(row.enabled),
+            keyEnabled: Boolean(row.enabled) && !adminRevoked,
             accountEnabled: Boolean(wallet.owner.enabled),
-            enabled: Boolean(row.enabled) && Boolean(wallet.owner.enabled),
+            enabled: Boolean(row.enabled) && !adminRevoked && Boolean(wallet.owner.enabled),
           }
         }
         return { ...base, userId: row.user_id, sharedWallet: true }
@@ -534,12 +589,27 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
             throw storeError('quota_below_usage', 'Quota cannot be lower than settled and reserved usage.')
           }
           const nextQuota = row.user_id ? row.quota_micros : (patch.quotaMicros ?? row.quota_micros)
-          return summarize(writeKey.get(
+          const nextEnabled = patch.enabled === undefined ? row.enabled : Number(patch.enabled)
+          const nextAdminRevoked = patch.enabled === undefined
+            ? row.admin_revoked
+            : (row.user_id ? Number(!patch.enabled) : 0)
+          const nextExpiresAt = patch.expiresAt === undefined ? row.expires_at : patch.expiresAt
+          const nextAdminExpiresAt = patch.expiresAt === undefined
+            ? row.admin_expires_at
+            : (row.user_id ? patch.expiresAt : null)
+          const nextModels = patch.models === undefined ? row.models : JSON.stringify(patch.models)
+          const nextAdminModels = patch.models === undefined
+            ? row.admin_models
+            : (row.user_id ? (patch.models === null ? null : JSON.stringify(patch.models)) : null)
+          return summarize(writeKeyAdmin.get(
             patch.name ?? row.name,
             nextQuota,
-            patch.expiresAt === undefined ? row.expires_at : patch.expiresAt,
-            patch.models === undefined ? row.models : JSON.stringify(patch.models),
-            patch.enabled === undefined ? row.enabled : Number(patch.enabled),
+            nextExpiresAt,
+            nextModels,
+            nextEnabled,
+            nextAdminRevoked,
+            nextAdminExpiresAt,
+            nextAdminModels,
             id,
           ))
         })
@@ -550,7 +620,7 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
           recoverStale(now)
           const raw = getKeyRow.get(keyId)
           if (!raw) return { error: 'invalid_key' }
-          if (!raw.enabled) return { error: 'key_disabled' }
+          if (!raw.enabled || raw.admin_revoked) return { error: 'key_disabled' }
           const key = summarize(raw)
           if (!key.enabled) return { error: 'key_disabled' }
           if (key.expiresAt !== null && Date.parse(key.expiresAt) <= now) return { error: 'key_expired' }
@@ -737,7 +807,7 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
       revealKeySecret(keyId) {
         const row = getKeyRow.get(keyId)
         if (!row) return null
-        return decryptSecret(row.encrypted_secret, vaultKey)
+        return decryptSecretWithFallback(row.encrypted_secret, vaultKey, previousVaultKey)
       },
 
       // --- User account & shared-wallet self-service console methods ---
@@ -828,19 +898,23 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
           removeSession.run(digest(token))
         }
       },
-      createAdminSession(ttlMs) {
+      createAdminSession(ttlMs, credFingerprint = null) {
         const token = `adm_${randomBytes(32).toString('base64url')}`
         const now = Date.now()
         purgeExpiredAdminSessions.run(now)
-        insertAdminSession.run(digest(token), now + ttlMs, new Date(now).toISOString())
+        insertAdminSession.run(digest(token), now + ttlMs, credFingerprint, new Date(now).toISOString())
         return token
       },
-      hasAdminSession(token) {
+      hasAdminSession(token, expectedFingerprint = null) {
         if (typeof token !== 'string' || !token.startsWith('adm_')) return false
         const hashKey = digest(token)
         const row = findAdminSession.get(hashKey)
         if (!row) return false
         if (row.expires_at <= Date.now()) {
+          removeAdminSession.run(hashKey)
+          return false
+        }
+        if (expectedFingerprint !== null && row.cred_fingerprint !== expectedFingerprint) {
           removeAdminSession.run(hashKey)
           return false
         }
@@ -850,6 +924,9 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
         if (typeof token === 'string' && token.startsWith('adm_')) {
           removeAdminSession.run(digest(token))
         }
+      },
+      deleteAllAdminSessions() {
+        removeAllAdminSessions.run()
       },
       listUsers() {
         recoverBeforeRead()
@@ -1201,7 +1278,7 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
       revealUserKeySecret(userId, keyId) {
         const row = getKeyRow.get(keyId)
         if (!row || row.user_id !== userId) return null
-        return decryptSecret(row.encrypted_secret, vaultKey)
+        return decryptSecretWithFallback(row.encrypted_secret, vaultKey, previousVaultKey)
       },
       createUserKey(userId, { name, expiresAt = null, models }, maxKeysPerUser) {
         return transaction(() => {
@@ -1233,6 +1310,26 @@ export function createStore(databasePath, { encryptionSecret = null } = {}) {
           if (!owner || !owner.enabled) throw storeError('account_disabled', 'Tài khoản đã bị vô hiệu hóa.')
           const row = getKeyRow.get(keyId)
           if (!row || row.user_id !== userId) return null
+          if (patch.enabled === true && row.admin_revoked) {
+            throw storeError('admin_key_locked', 'Khóa này đã bị quản trị viên thu hồi nên bạn không thể tự bật lại.')
+          }
+          if (patch.models !== undefined && row.admin_models !== null) {
+            const allowedByAdmin = new Set(JSON.parse(row.admin_models))
+            if (patch.models === null || patch.models.some((m) => !allowedByAdmin.has(m))) {
+              throw storeError(
+                'admin_policy_violation',
+                'Quản trị viên đã giới hạn danh sách model cho khóa này — bạn không thể nới rộng vượt phạm vi cho phép.',
+              )
+            }
+          }
+          if (patch.expiresAt !== undefined && row.admin_expires_at !== null) {
+            if (patch.expiresAt === null || Date.parse(patch.expiresAt) > Date.parse(row.admin_expires_at)) {
+              throw storeError(
+                'admin_policy_violation',
+                'Quản trị viên đã đặt trần hạn dùng cho khóa này — bạn không thể gia hạn vượt mức cho phép.',
+              )
+            }
+          }
           if (patch.enabled === true && !row.enabled && maxKeysPerUser !== null) {
             const agg = userKeyAggregates.get(userId)
             const activeKeyCount = Number(agg?.active_key_count ?? 0)

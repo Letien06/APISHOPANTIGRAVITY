@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1083,5 +1084,211 @@ test('Password change, admin reset password, giftcodes, wallet ledger, analytics
     await closeServer(gateway);
     store.close();
     rmSync(backupDir, { recursive: true, force: true });
+  }
+});
+
+test('Admin key governance, /usage no-GET-secret form, pre-body auth rate limit without user lockout, malformed URL 400, and revoke-all admin sessions', async () => {
+  const adminToken = 'test_admin_token_32_characters_minimum_0004';
+  const store = createStore(':memory:', { encryptionSecret: 'independent-vault-secret-0123456789' });
+  const gateway = createGateway({
+    config: {
+      adminToken,
+      adminUsername: 'admin',
+      adminPassword: 'TestAdminPass@2026',
+      routerApiKey: 'test_router_key',
+      routerOrigin: 'http://127.0.0.1:1',
+      models: new Map([
+        [
+          'gemini-3.8-flash',
+          {
+            id: 'gemini-3.8-flash',
+            inputMicrosPerMillion: 1_200_000,
+            cachedInputMicrosPerMillion: 300_000,
+            outputMicrosPerMillion: 10_000_000,
+            maxInputTokens: 131_072,
+            maxOutputTokens: 32_768,
+            chatOutputLimitField: 'max_tokens',
+          },
+        ],
+        [
+          'claude-opus-5-5',
+          {
+            id: 'claude-opus-5-5',
+            inputMicrosPerMillion: 128_000_000,
+            cachedInputMicrosPerMillion: 32_000_000,
+            outputMicrosPerMillion: 640_000_000,
+            maxInputTokens: 131_072,
+            maxOutputTokens: 32_768,
+            chatOutputLimitField: 'max_tokens',
+          },
+        ],
+      ]),
+      upstreamTimeoutMs: 5_000,
+      maxBodyBytes: 1_048_576,
+      defaultUserQuotaMicros: 0,
+      maxKeysPerUser: 5,
+      sessionTtlMs: 3_600_000,
+      inviteCode: null,
+    },
+    store,
+  });
+
+  const gwOrigin = await listenEphemeral(gateway);
+  const publicServer = createPublicFrontendServer({ gatewayOrigin: gwOrigin });
+  const adminServer = createAdminFrontendServer({ gatewayOrigin: gwOrigin });
+  const publicOrigin = await listenEphemeral(publicServer);
+  const adminOrigin = await listenEphemeral(adminServer);
+  const adminHeaders = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  async function sendRawTarget(port, rawTarget) {
+    return new Promise((resolve) => {
+      const sock = connect(port, '127.0.0.1', () => {
+        sock.write(`GET ${rawTarget} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+      });
+      let data = '';
+      sock.on('data', (chunk) => { data += chunk.toString(); });
+      sock.on('end', () => resolve(data.split('\r\n')[0] || ''));
+      sock.on('error', () => resolve(''));
+    });
+  }
+
+  try {
+    // 1. /usage HTML omits name attribute on API key input so non-JS form submit can never leak key to URL
+    const usageHtml = await (await fetch(`${publicOrigin}/usage`)).text();
+    const inputMatch = usageHtml.match(/<input[^>]*id="api-key-input"[^>]*>/s);
+    assert.ok(inputMatch);
+    assert.doesNotMatch(inputMatch[0], /\bname=/i);
+
+    // 2. Malformed URLs on public & admin frontends return 400 cleanly and never crash the server
+    const pubPort = publicServer.address().port;
+    const admPort = adminServer.address().port;
+    assert.match(await sendRawTarget(pubPort, '//:::'), /^HTTP\/1\.1 400 /);
+    assert.match(await sendRawTarget(admPort, 'http://[::1'), /^HTTP\/1\.1 400 /);
+    assert.equal((await fetch(`${publicOrigin}/`)).status, 200);
+    assert.equal((await fetch(`${adminOrigin}/`)).status, 200);
+
+    // 3. Default registration starts at $0.00 (no free quota farming) + Admin key governance cannot be bypassed by owner
+    const regRes = await fetch(`${publicOrigin}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: publicOrigin },
+      body: JSON.stringify({ username: 'gov_user', email: 'gov@example.com', password: 'StrongPassword1!' }),
+    });
+    assert.equal(regRes.status, 201);
+    const regPayload = await regRes.json();
+    assert.equal(regPayload.user.quotaMicros, 0);
+    const cookie = (regRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+    const key = await (await fetch(`${publicOrigin}/api/console/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: publicOrigin },
+      body: JSON.stringify({ name: 'User Key', expiresAt: null, models: null }),
+    })).json();
+
+    // Admin revokes key -> owner CANNOT re-enable it!
+    assert.equal((await fetch(`${adminOrigin}/admin/v1/keys/${key.id}`, {
+      method: 'DELETE',
+      headers: adminHeaders,
+    })).status, 204);
+
+    const ownerReenable = await fetch(`${publicOrigin}/api/console/keys/${key.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: publicOrigin },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(ownerReenable.status, 403);
+    assert.equal((await ownerReenable.json()).error.code, 'admin_key_locked');
+
+    // Admin re-enables and restricts models + expiry ceiling -> owner cannot widen models or extend expiry
+    assert.equal((await fetch(`${adminOrigin}/admin/v1/keys/${key.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        enabled: true,
+        models: ['gemini-3.8-flash'],
+        expiresAt: '2027-01-01T00:00:00.000Z',
+      }),
+    })).status, 200);
+
+    const widenModels = await fetch(`${publicOrigin}/api/console/keys/${key.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: publicOrigin },
+      body: JSON.stringify({ models: null }),
+    });
+    assert.equal(widenModels.status, 403);
+    assert.equal((await widenModels.json()).error.code, 'admin_policy_violation');
+
+    const extendExpiry = await fetch(`${publicOrigin}/api/console/keys/${key.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: publicOrigin },
+      body: JSON.stringify({ expiresAt: null }),
+    });
+    assert.equal(extendExpiry.status, 403);
+    assert.equal((await extendExpiry.json()).error.code, 'admin_policy_violation');
+
+    // Owner CAN narrow expiry earlier within Admin's ceiling
+    const narrowExpiry = await fetch(`${publicOrigin}/api/console/keys/${key.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: publicOrigin },
+      body: JSON.stringify({ expiresAt: '2026-12-20T00:00:00.000Z' }),
+    });
+    assert.equal(narrowExpiry.status, 200);
+
+    // 4. Auth body capped at 16KB (413) & attacker IP failing login cannot lock out legitimate user on another IP
+    const hugeAuthBody = await fetch(`${publicOrigin}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.5' },
+      body: JSON.stringify({ identifier: 'a'.repeat(20_000), password: 'x' }),
+    });
+    assert.equal(hugeAuthBody.status, 413);
+
+    let attackerBlocked = false;
+    for (let i = 0; i < 12; i += 1) {
+      const r = await fetch(`${publicOrigin}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.99' },
+        body: JSON.stringify({ identifier: 'gov_user', password: `bad-${i}` }),
+      });
+      if (r.status === 429) {
+        attackerBlocked = true;
+        break;
+      }
+    }
+    assert.equal(attackerBlocked, true);
+
+    // Legitimate user from another IP STILL logs in cleanly!
+    const legitLogin = await fetch(`${publicOrigin}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10' },
+      body: JSON.stringify({ identifier: 'gov_user', password: 'StrongPassword1!' }),
+    });
+    assert.equal(legitLogin.status, 200);
+
+    // 5. POST /admin/v1/sessions/revoke-all immediately invalidates ALL active admin sessions
+    const a1 = await fetch(`${adminOrigin}/admin/v1/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: adminOrigin },
+      body: JSON.stringify({ username: 'admin', password: 'TestAdminPass@2026' }),
+    });
+    const a2 = await fetch(`${adminOrigin}/admin/v1/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: adminOrigin },
+      body: JSON.stringify({ username: 'admin', password: 'TestAdminPass@2026' }),
+    });
+    const c1 = (a1.headers.get('set-cookie') ?? '').split(';')[0];
+    const c2 = (a2.headers.get('set-cookie') ?? '').split(';')[0];
+    assert.equal((await fetch(`${adminOrigin}/admin/v1/users`, { headers: { Cookie: c2 } })).status, 200);
+
+    const revRes = await fetch(`${adminOrigin}/admin/v1/sessions/revoke-all`, {
+      method: 'POST',
+      headers: { Cookie: c1, Origin: adminOrigin },
+    });
+    assert.equal(revRes.status, 200);
+    assert.equal((await fetch(`${adminOrigin}/admin/v1/users`, { headers: { Cookie: c1 } })).status, 401);
+    assert.equal((await fetch(`${adminOrigin}/admin/v1/users`, { headers: { Cookie: c2 } })).status, 401);
+  } finally {
+    await closeServer(publicServer);
+    await closeServer(adminServer);
+    await closeServer(gateway);
+    store.close();
   }
 });

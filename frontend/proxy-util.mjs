@@ -22,6 +22,23 @@ export const SECURITY_HEADERS = {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 };
 
+export function sendBadRequest(res, message = 'Malformed request URL.') {
+  res.writeHead(400, {
+    ...SECURITY_HEADERS,
+    'cache-control': 'no-store',
+    'content-type': 'application/json; charset=utf-8',
+  });
+  res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'invalid_request', message } }));
+}
+
+export function parseRequestUrl(req) {
+  try {
+    return new URL(req.url ?? '/', 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
 export function sendNotFound(res) {
   res.writeHead(404, {
     ...SECURITY_HEADERS,

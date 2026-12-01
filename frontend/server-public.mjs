@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { proxyToGateway, sendNotFound, serveStaticAsset } from './proxy-util.mjs';
+import { parseRequestUrl, proxyToGateway, sendBadRequest, sendNotFound, serveStaticAsset } from './proxy-util.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, 'public');
@@ -80,7 +80,8 @@ export function createPublicFrontendServer({ gatewayOrigin = 'http://127.0.0.1:2
   const origin = new URL(gatewayOrigin).origin;
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    const url = parseRequestUrl(req);
+    if (!url) return sendBadRequest(res);
     const { pathname, search } = url;
 
     if (req.method === 'GET' && STATIC_ROUTES.has(pathname)) {

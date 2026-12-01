@@ -33,11 +33,11 @@ if ! docker compose version >/dev/null 2>&1; then
   apt-get install -y -qq docker-compose-plugin
 fi
 
-# Prompt or accept credentials via environment variables
+# Prompt or accept credentials via environment variables (distinct passwords per service)
 ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
 if [[ -z "${ADMIN_PASSWORD:-}" ]]; then
   if [[ -t 0 ]]; then
-    read -r -s -p "Nhap mat khau dang nhap cho manage.tiencoder.tech & admin.tiencoder.tech (de trong se tu sinh): " ADMIN_PASSWORD
+    read -r -s -p "Nhap mat khau dang nhap cho manage.tiencoder.tech (de trong se tu sinh): " ADMIN_PASSWORD
     echo ""
   fi
 fi
@@ -45,9 +45,10 @@ if [[ -z "${ADMIN_PASSWORD:-}" ]]; then
   ADMIN_PASSWORD="$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9@#%!' | head -c 16)"
 fi
 
-WEB_PASSWORD="${WEB_PASSWORD:-$ADMIN_PASSWORD}"
+WEB_PASSWORD="${WEB_PASSWORD:-$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9@#%!' | head -c 16)}"
 ROUTER_API_KEY="${ROUTER_API_KEY:-sk-ag-$(openssl rand -hex 20)}"
 ADMIN_TOKEN="${ADMIN_TOKEN:-$(openssl rand -hex 24)}"
+KEY_VAULT_SECRET="${KEY_VAULT_SECRET:-$(openssl rand -hex 32)}"
 
 echo "=== [2/6] Cai dat Antigravity-Manager (127.0.0.1:8045) ==="
 mkdir -p /opt/antigravity-manager/data
@@ -84,6 +85,7 @@ cat > /opt/9router-admin/Caddyfile <<'EOF'
 }
 
 :20130 {
+  bind 127.0.0.1
   @blocked path /v1 /v1/* /v1beta /v1beta/*
   respond @blocked 404
   reverse_proxy 127.0.0.1:8045
@@ -114,11 +116,14 @@ if [[ ! -f /opt/9router-gateway/.env ]]; then
 HOST=127.0.0.1
 PORT=20129
 ADMIN_TOKEN=${ADMIN_TOKEN}
+KEY_VAULT_SECRET=${KEY_VAULT_SECRET}
 ADMIN_USERNAME=${ADMIN_USERNAME}
 ADMIN_PASSWORD=${ADMIN_PASSWORD}
 ROUTER_BASE_URL=http://127.0.0.1:8045/v1
 ROUTER_API_KEY=${ROUTER_API_KEY}
-DEFAULT_USER_QUOTA_MICROS=1000000
+# Mac dinh 0 USD de tranh farm tai khoan ao; nap vi bang Giftcode hoac Admin duyet (hoac dat INVITE_CODE)
+DEFAULT_USER_QUOTA_MICROS=0
+INVITE_CODE=
 MAX_KEYS_PER_USER=5
 SESSION_TTL_HOURS=168
 UPSTREAM_TIMEOUT_MS=600000

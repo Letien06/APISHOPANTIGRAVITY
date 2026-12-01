@@ -33,6 +33,7 @@ const LIVE_INTERVAL_MS = 3000;
 
 const dom = {
   liveStatus: document.getElementById('live-status'),
+  revokeAllSessionsBtn: document.getElementById('revoke-all-sessions-btn'),
   logoutBtn: document.getElementById('logout-btn'),
   adminLiveToggle: document.getElementById('admin-live-toggle'),
   authSection: document.getElementById('auth-section'),
@@ -342,6 +343,7 @@ function logout(reasonMessage = '', { notifyServer = false } = {}) {
   dom.detailSection.classList.add('hidden');
   dom.workspace.classList.add('hidden');
   dom.logoutBtn.classList.add('hidden');
+  dom.revokeAllSessionsBtn?.classList.add('hidden');
   dom.authSection.classList.remove('hidden');
   setGlobalFeedback('');
   setAuthError(reasonMessage);
@@ -1455,6 +1457,7 @@ function showAuthenticatedWorkspace() {
   dom.authSection.classList.add('hidden');
   dom.workspace.classList.remove('hidden');
   dom.logoutBtn.classList.remove('hidden');
+  dom.revokeAllSessionsBtn?.classList.remove('hidden');
   announce('Đăng nhập quản trị thành công.');
 }
 
@@ -1537,6 +1540,20 @@ dom.authForm.addEventListener('submit', async (event) => {
 });
 
 dom.logoutBtn.addEventListener('click', () => logout('', { notifyServer: true }));
+
+if (dom.revokeAllSessionsBtn) {
+  dom.revokeAllSessionsBtn.addEventListener('click', async () => {
+    dom.revokeAllSessionsBtn.disabled = true;
+    try {
+      await adminFetch('/admin/v1/sessions/revoke-all', { method: 'POST' });
+      logout('Đã thu hồi toàn bộ phiên đăng nhập quản trị trên mọi thiết bị. Vui lòng đăng nhập lại.');
+    } catch (error) {
+      if (state.authenticated) setGlobalFeedback(error.message ?? 'Không thể thu hồi phiên quản trị.', 'danger');
+    } finally {
+      dom.revokeAllSessionsBtn.disabled = false;
+    }
+  });
+}
 
 dom.refreshAllBtn.addEventListener('click', async () => {
   setGlobalFeedback('');

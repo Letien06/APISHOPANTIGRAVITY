@@ -357,7 +357,13 @@ function renderKeys() {
               ${copyControl}
             </div>
           </td>
-          <td><span class="badge badge-${meta.tone}">${escapeHtml(meta.label)}</span></td>
+          <td>
+            ${
+              key.adminRevoked
+                ? '<span class="badge badge-danger">Bị Admin thu hồi</span>'
+                : `<span class="badge badge-${meta.tone}">${escapeHtml(meta.label)}</span>`
+            }
+          </td>
           <td class="num">
             <div><strong>${escapeHtml(formatMicrosToUsd(key.usedMicros))}</strong></div>
             <span class="sub-line">Dùng chung ví · Còn ${escapeHtml(formatMicrosToUsd(key.remainingMicros))}</span>
@@ -370,9 +376,11 @@ function renderKeys() {
               <button type="button" class="btn btn-outline btn-sm" data-action="history" data-id="${escapeHtml(key.id)}">Lịch sử</button>
               <button type="button" class="btn btn-outline btn-sm" data-action="edit" data-id="${escapeHtml(key.id)}">Sửa</button>
               ${
-                key.enabled
-                  ? `<button type="button" class="btn btn-danger-outline btn-sm" data-action="disable" data-id="${escapeHtml(key.id)}">Vô hiệu hóa</button>`
-                  : `<button type="button" class="btn btn-mint btn-sm" data-action="enable" data-id="${escapeHtml(key.id)}">Bật lại</button>`
+                key.adminRevoked
+                  ? '<span class="muted-null" style="font-size: 0.78rem; align-self: center">Đã khóa bởi Admin</span>'
+                  : key.enabled
+                    ? `<button type="button" class="btn btn-danger-outline btn-sm" data-action="disable" data-id="${escapeHtml(key.id)}">Vô hiệu hóa</button>`
+                    : `<button type="button" class="btn btn-mint btn-sm" data-action="enable" data-id="${escapeHtml(key.id)}">Bật lại</button>`
               }
             </div>
           </td>

@@ -32,6 +32,8 @@ const STORE_ERROR_STATUS = {
   username_taken: 409,
   email_taken: 409,
   account_disabled: 403,
+  admin_key_locked: 403,
+  admin_policy_violation: 403,
   invalid_current_password: 400,
   giftcode_exists: 409,
   giftcode_not_found: 404,
@@ -492,6 +494,40 @@ function inputCostWithCacheMicros(inputTokens, cachedTokens, inputRate, cachedRa
   return cost <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(cost) : null;
 }
 
+function estimateValueTokens(value, depth = 0) {
+  if (value === null || value === undefined || depth > 12) return 0;
+  if (typeof value === 'string') {
+    if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(value)) return 1600;
+    return Math.ceil(value.length / 3);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return 2;
+  if (Array.isArray(value)) {
+    let total = 0;
+    for (const item of value) total += 4 + estimateValueTokens(item, depth + 1);
+    return total;
+  }
+  if (typeof value === 'object') {
+    let total = 4;
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'image_url' && typeof v === 'string' && /^https?:\/\//i.test(v)) {
+        total += 1600;
+        continue;
+      }
+      total += 2 + estimateValueTokens(v, depth + 1);
+    }
+    return total;
+  }
+  return 0;
+}
+
+function estimatePromptTokens(body) {
+  let total = 12;
+  for (const field of ['messages', 'input', 'instructions', 'system', 'tools', 'functions']) {
+    if (body[field] !== undefined) total += estimateValueTokens(body[field]);
+  }
+  return Math.max(16, total);
+}
+
 function inferenceBudget(body, endpoint, model) {
   if (Object.hasOwn(body, 'stream') && typeof body.stream !== 'boolean') {
     throw badInput('stream must be a boolean.');
@@ -555,34 +591,94 @@ function keyError(code) {
   }
 }
 
-function createAuthRateLimiter({ windowMs = 5 * 60_000, maxAttempts = 25 } = {}) {
+function createAuthRateLimiter({
+  windowMs = 5 * 60_000,
+  maxIpAttempts = 30,
+  maxPairFailures = 10,
+  maxAccountFailures = 0,
+  maxBuckets = 2000,
+} = {}) {
   const buckets = new Map();
-  function hit(key, now) {
-    if (buckets.size > 500) {
-      for (const [k, item] of buckets) {
-        if (item.resetAt <= now) buckets.delete(k);
-      }
+
+  function evictIfNeeded(now) {
+    if (buckets.size < maxBuckets) return;
+    for (const [k, item] of buckets) {
+      if (item.resetAt <= now) buckets.delete(k);
     }
-    const entry = buckets.get(key);
-    if (!entry || entry.resetAt <= now) {
-      buckets.set(key, { count: 1, resetAt: now + windowMs });
-      return;
-    }
-    entry.count += 1;
-    if (entry.count > maxAttempts) {
-      throw new HttpError(429, 'rate_limited', 'Quá nhiều lượt thử xác thực. Vui lòng chờ vài phút rồi thử lại.');
+    while (buckets.size >= maxBuckets) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      buckets.delete(oldestKey);
     }
   }
-  return function check(req, accountIdentifier = '') {
-    const now = Date.now();
-    // Trust Cloudflare edge IP when present; otherwise fall back to socket address (avoids trivial X-Forwarded-For spoofing).
-    const cfIp = String(req.headers['cf-connecting-ip'] ?? '').trim();
-    const ipKey = `ip:${cfIp || req.socket.remoteAddress || 'local'}`;
-    hit(ipKey, now);
-    const normalizedAcct = String(accountIdentifier ?? '').trim().toLowerCase();
-    if (normalizedAcct) {
-      hit(`acct:${normalizedAcct}`, now);
+
+  function incrementBucket(key, now) {
+    const entry = buckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      evictIfNeeded(now);
+      const next = { count: 1, resetAt: now + windowMs };
+      buckets.set(key, next);
+      return next.count;
     }
+    entry.count += 1;
+    return entry.count;
+  }
+
+  function isBlocked(key, limit, now) {
+    const entry = buckets.get(key);
+    if (!entry) return false;
+    if (entry.resetAt <= now) {
+      buckets.delete(key);
+      return false;
+    }
+    return entry.count >= limit;
+  }
+
+  function getIp(req) {
+    const cfIp = String(req.headers['cf-connecting-ip'] ?? '').trim().slice(0, 64);
+    return cfIp || String(req.socket.remoteAddress || 'local').slice(0, 64);
+  }
+
+  function hashedKey(prefix, raw) {
+    const normalized = String(raw ?? '').trim().toLowerCase().slice(0, 160);
+    if (!normalized) return '';
+    return `${prefix}:${hash(normalized).toString('hex').slice(0, 24)}`;
+  }
+
+  return {
+    checkIp(req) {
+      const now = Date.now();
+      const count = incrementBucket(`ip:${getIp(req)}`, now);
+      if (count > maxIpAttempts) {
+        throw new HttpError(429, 'rate_limited', 'Quá nhiều lượt thử xác thực từ địa chỉ IP này. Vui lòng chờ vài phút rồi thử lại.');
+      }
+    },
+    assertNotLocked(req, identifier = '') {
+      const now = Date.now();
+      const pairKey = hashedKey(`pair:${getIp(req)}`, identifier);
+      if (pairKey && isBlocked(pairKey, maxPairFailures, now)) {
+        throw new HttpError(429, 'rate_limited', 'Quá nhiều lượt thử sai cho tài khoản này. Vui lòng chờ vài phút rồi thử lại.');
+      }
+      if (maxAccountFailures > 0) {
+        const acctKey = hashedKey('acct', identifier);
+        if (acctKey && isBlocked(acctKey, maxAccountFailures, now)) {
+          throw new HttpError(429, 'rate_limited', 'Quá nhiều lượt thử sai quản trị. Vui lòng chờ vài phút hoặc dùng ADMIN_TOKEN.');
+        }
+      }
+    },
+    recordFailure(req, identifier = '') {
+      const now = Date.now();
+      const pairKey = hashedKey(`pair:${getIp(req)}`, identifier);
+      if (pairKey) incrementBucket(pairKey, now);
+      if (maxAccountFailures > 0) {
+        const acctKey = hashedKey('acct', identifier);
+        if (acctKey) incrementBucket(acctKey, now);
+      }
+    },
+    clearSuccess(req, identifier = '') {
+      const pairKey = hashedKey(`pair:${getIp(req)}`, identifier);
+      if (pairKey) buckets.delete(pairKey);
+    },
   };
 }
 
@@ -590,12 +686,14 @@ export function createGateway({ config, store }) {
   const adminHash = hash(config.adminToken);
   const adminUsernameHash = hash((config.adminUsername ?? 'admin').toLowerCase());
   const adminPasswordHash = config.adminPassword ? hash(config.adminPassword) : null;
+  const adminCredFingerprint = hash(`${(config.adminUsername ?? 'admin').toLowerCase()}:${config.adminPassword ?? ''}:${config.adminToken}`).toString('hex');
+  const authMaxBodyBytes = Math.min(config.maxBodyBytes ?? 16_384, 16_384);
   const notFound = () => new HttpError(404, 'not_found', 'Route or resource not found.');
   const running = new Set();
-  const checkAuthRate = createAuthRateLimiter();
-  const checkAdminLoginRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxAttempts: 15 });
-  const checkRedeemRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxAttempts: 20 });
-  const defaultUserQuotaMicros = config.defaultUserQuotaMicros ?? 1_000_000;
+  const checkAuthRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 30, maxPairFailures: 10, maxAccountFailures: 0 });
+  const checkAdminLoginRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 20, maxPairFailures: 10, maxAccountFailures: 15 });
+  const checkRedeemRate = createAuthRateLimiter({ windowMs: 5 * 60_000, maxIpAttempts: 25, maxPairFailures: 12, maxAccountFailures: 0 });
+  const defaultUserQuotaMicros = config.defaultUserQuotaMicros ?? 0;
   const maxKeysPerUser = config.maxKeysPerUser ?? 5;
   const sessionTtlMs = config.sessionTtlMs ?? 7 * 24 * 3_600_000;
   const inviteCode = config.inviteCode ?? null;
@@ -639,9 +737,9 @@ export function createGateway({ config, store }) {
 
     if (url.pathname === '/api/auth/register' && req.method === 'POST') {
       assertSameOriginCsrf(req);
-      const body = await readObject(req, config.maxBodyBytes);
+      checkAuthRate.checkIp(req);
+      const body = await readObject(req, authMaxBodyBytes);
       const username = typeof body.username === 'string' ? body.username.trim() : '';
-      checkAuthRate(req, username);
       const email = typeof body.email === 'string' ? body.email.trim() : '';
       const password = typeof body.password === 'string' ? body.password : '';
       const providedInvite = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : '';
@@ -676,20 +774,23 @@ export function createGateway({ config, store }) {
 
     if (url.pathname === '/api/auth/login' && req.method === 'POST') {
       assertSameOriginCsrf(req);
-      const body = await readObject(req, config.maxBodyBytes);
-      const identifier = typeof body.identifier === 'string' ? body.identifier.trim() : '';
+      checkAuthRate.checkIp(req);
+      const body = await readObject(req, authMaxBodyBytes);
+      const identifier = typeof body.identifier === 'string' ? body.identifier.trim().slice(0, 160) : '';
       const password = typeof body.password === 'string' ? body.password : '';
-      checkAuthRate(req, identifier);
       if (!identifier || !password) {
         throw badInput('Vui lòng nhập tên đăng nhập/email và mật khẩu.');
       }
+      checkAuthRate.assertNotLocked(req, identifier);
       const result = store.authenticateUser({ identifier, password });
       if (result.error === 'account_disabled') {
         throw new HttpError(403, 'account_disabled', 'Tài khoản này đã bị vô hiệu hóa.');
       }
       if (result.error || !result.user) {
+        checkAuthRate.recordFailure(req, identifier);
         throw new HttpError(401, 'invalid_credentials', 'Tên đăng nhập/email hoặc mật khẩu không đúng.');
       }
+      checkAuthRate.clearSuccess(req, identifier);
       const token = store.createSession(result.user.id, sessionTtlMs);
       res.setHeader('set-cookie', sessionCookieHeader(req, token, Math.floor(sessionTtlMs / 1000)));
       return json(res, 200, { user: formatUserProfile(result.user) });
@@ -697,9 +798,10 @@ export function createGateway({ config, store }) {
 
     if (url.pathname === '/api/auth/change-password' && req.method === 'POST') {
       assertSameOriginCsrf(req);
+      checkAuthRate.checkIp(req);
       const { user, token } = authenticateSession(req);
-      checkAuthRate(req, `pw:${user.id}`);
-      const body = await readObject(req, config.maxBodyBytes);
+      checkAuthRate.assertNotLocked(req, `pw:${user.id}`);
+      const body = await readObject(req, authMaxBodyBytes);
       const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
       const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
       if (!currentPassword) {
@@ -711,7 +813,13 @@ export function createGateway({ config, store }) {
       if (currentPassword === newPassword) {
         throw badInput('Mật khẩu mới phải khác mật khẩu hiện tại.');
       }
-      store.changeUserPassword(user.id, { currentPassword, newPassword, keepSessionToken: token });
+      try {
+        store.changeUserPassword(user.id, { currentPassword, newPassword, keepSessionToken: token });
+      } catch (err) {
+        if (err?.code === 'invalid_current_password') checkAuthRate.recordFailure(req, `pw:${user.id}`);
+        throw err;
+      }
+      checkAuthRate.clearSuccess(req, `pw:${user.id}`);
       return json(res, 200, { ok: true, message: 'Đã đổi mật khẩu thành công. Các thiết bị khác đã được đăng xuất.' });
     }
 
@@ -737,13 +845,21 @@ export function createGateway({ config, store }) {
     }
 
     if (url.pathname === '/api/console/redeem' && req.method === 'POST') {
-      checkRedeemRate(req, `redeem:${user.id}`);
-      const body = await readObject(req, config.maxBodyBytes);
+      checkRedeemRate.checkIp(req);
+      checkRedeemRate.assertNotLocked(req, `redeem:${user.id}`);
+      const body = await readObject(req, authMaxBodyBytes);
       const code = typeof body.code === 'string' ? body.code.trim() : '';
       if (!code || code.length > 64) {
         throw badInput('Vui lòng nhập mã nạp hợp lệ.');
       }
-      const redeemed = store.redeemGiftcode(user.id, code);
+      let redeemed;
+      try {
+        redeemed = store.redeemGiftcode(user.id, code);
+      } catch (err) {
+        checkRedeemRate.recordFailure(req, `redeem:${user.id}`);
+        throw err;
+      }
+      checkRedeemRate.clearSuccess(req, `redeem:${user.id}`);
       return json(res, 200, {
         ...redeemed,
         user: formatUserProfile(redeemed.user),
@@ -803,25 +919,29 @@ export function createGateway({ config, store }) {
 
   function hasValidAdminSession(req) {
     const token = readCookie(req, ADMIN_SESSION_COOKIE);
-    return store.hasAdminSession(token);
+    return store.hasAdminSession(token, adminCredFingerprint);
   }
 
   async function admin(req, res, url) {
     if (url.pathname === '/admin/v1/login' && req.method === 'POST') {
       assertSameOriginCsrf(req);
+      checkAdminLoginRate.checkIp(req);
       if (!adminPasswordHash) {
         throw new HttpError(403, 'admin_password_not_configured', 'Chưa cấu hình ADMIN_PASSWORD trên máy chủ. Hãy đăng nhập bằng ADMIN_TOKEN.');
       }
-      const body = await readObject(req, config.maxBodyBytes);
-      const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+      const body = await readObject(req, authMaxBodyBytes);
+      const username = typeof body.username === 'string' ? body.username.trim().toLowerCase().slice(0, 64) : '';
       const password = typeof body.password === 'string' ? body.password : '';
-      checkAdminLoginRate(req, username || 'admin');
+      const rateTarget = username || 'admin';
+      checkAdminLoginRate.assertNotLocked(req, rateTarget);
       const userOk = Boolean(username) && timingSafeEqual(adminUsernameHash, hash(username));
       const passOk = Boolean(password) && timingSafeEqual(adminPasswordHash, hash(password));
       if (!userOk || !passOk) {
+        checkAdminLoginRate.recordFailure(req, rateTarget);
         throw new HttpError(401, 'invalid_credentials', 'Tên tài khoản hoặc mật khẩu quản trị không đúng.');
       }
-      const sessToken = store.createAdminSession(ADMIN_SESSION_TTL_MS);
+      checkAdminLoginRate.clearSuccess(req, rateTarget);
+      const sessToken = store.createAdminSession(ADMIN_SESSION_TTL_MS, adminCredFingerprint);
       res.setHeader('set-cookie', sessionCookieHeader(req, sessToken, Math.floor(ADMIN_SESSION_TTL_MS / 1000), ADMIN_SESSION_COOKIE));
       return json(res, 200, { ok: true, username: config.adminUsername ?? 'admin' });
     }
@@ -843,6 +963,11 @@ export function createGateway({ config, store }) {
       if (!hasValidAdminSession(req)) {
         throw new HttpError(401, 'admin_required', 'Supply a valid administrator credential.');
       }
+    }
+    if (url.pathname === '/admin/v1/sessions/revoke-all' && req.method === 'POST') {
+      store.deleteAllAdminSessions();
+      res.setHeader('set-cookie', sessionCookieHeader(req, '', 0, ADMIN_SESSION_COOKIE));
+      return json(res, 200, { ok: true });
     }
     if (url.pathname === '/admin/v1/models' && req.method === 'GET') {
       return json(res, 200, { items: [...config.models.values()] });
@@ -1017,9 +1142,12 @@ export function createGateway({ config, store }) {
     if (key.models !== null && !key.models.includes(body.model)) throw keyError('model_forbidden');
     const budget = inferenceBudget(body, endpoint, model);
     if (res.destroyed) return;
+    // Conservatively estimate incoming prompt cost so partial-wallet bounded reservations never lose money on large inputs.
+    const estimatedInputTokens = estimatePromptTokens(body);
+    const estimatedInputCostMicros = costMicros(estimatedInputTokens, model.inputMicrosPerMillion) ?? budget.inputReservedMicros;
     const minOutputSlice = Math.min(budget.outputTokens, 256);
     const minOutputCost = costMicros(minOutputSlice * budget.choices, model.outputMicrosPerMillion) ?? 50_000;
-    const minReserveMicros = Math.max(50_000, minOutputCost);
+    const minReserveMicros = Math.max(50_000, estimatedInputCostMicros + minOutputCost);
     const job = store.reserve({
       keyId: key.id, model: model.id, endpoint,
       inputReservedMicros: budget.inputReservedMicros,
@@ -1032,13 +1160,14 @@ export function createGateway({ config, store }) {
       inputReservedMicros: job.inputReservedMicros ?? budget.inputReservedMicros,
       outputReservedMicros: job.outputReservedMicros ?? budget.outputReservedMicros,
     };
-    // When bounded reservation is lower than worst-case projected cost, clamp upstream output token limit
-    // to what the reserved wallet balance can actually pay for, preventing runaway upstream cost losses.
+    // When bounded reservation is lower than worst-case projected cost, subtract estimated input cost FIRST
+    // and clamp upstream output tokens strictly to the remaining affordable budget.
     const actualReserve = effectiveBudget.inputReservedMicros + effectiveBudget.outputReservedMicros;
     const projectedCost = budget.inputReservedMicros + budget.outputReservedMicros;
     if (actualReserve < projectedCost) {
+      const remainingForOutput = Math.max(0, actualReserve - estimatedInputCostMicros);
       const maxAffordableOutput = Number(
-        (BigInt(actualReserve) * 1_000_000n) / (BigInt(model.outputMicrosPerMillion) * BigInt(budget.choices)),
+        (BigInt(remainingForOutput) * 1_000_000n) / (BigInt(model.outputMicrosPerMillion) * BigInt(budget.choices)),
       );
       if (maxAffordableOutput >= 1 && maxAffordableOutput < budget.outputTokens) {
         body[budget.field] = maxAffordableOutput;
@@ -1067,7 +1196,12 @@ export function createGateway({ config, store }) {
     res.setHeader('x-content-type-options', 'nosniff');
 
     try {
-      const url = new URL(req.url, 'http://localhost');
+      let url;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+      } catch {
+        throw badInput('Malformed request URL.');
+      }
       const { pathname } = url;
       if (CORS_API_PATHS.has(pathname)) {
         res.setHeader('access-control-allow-origin', '*');
@@ -1148,7 +1282,10 @@ export function createGateway({ config, store }) {
 function start() {
   const config = loadConfig();
   if (config.databasePath !== ':memory:') mkdirSync(dirname(config.databasePath), { recursive: true });
-  const store = createStore(config.databasePath, { encryptionSecret: config.adminToken });
+  const store = createStore(config.databasePath, {
+    encryptionSecret: config.keyVaultSecret ?? config.adminToken,
+    previousEncryptionSecret: config.keyVaultPreviousSecret ?? null,
+  });
   const server = createGateway({ config, store });
   server.on('error', (error) => {
     console.error('Gateway listener failed', error.code);

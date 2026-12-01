@@ -92,6 +92,12 @@ export function loadConfig(env = process.env) {
   const adminPassword = typeof env.ADMIN_PASSWORD === 'string' && env.ADMIN_PASSWORD.length >= 6
     ? env.ADMIN_PASSWORD
     : null;
+  const keyVaultSecret = typeof env.KEY_VAULT_SECRET === 'string' && env.KEY_VAULT_SECRET.trim()
+    ? secret(env.KEY_VAULT_SECRET.trim(), 'KEY_VAULT_SECRET', 16)
+    : adminToken;
+  const keyVaultPreviousSecret = typeof env.KEY_VAULT_PREVIOUS_SECRET === 'string' && env.KEY_VAULT_PREVIOUS_SECRET.trim()
+    ? secret(env.KEY_VAULT_PREVIOUS_SECRET.trim(), 'KEY_VAULT_PREVIOUS_SECRET', 16)
+    : null;
 
   const databasePath = env.DB_PATH ?? './data/gateway.sqlite';
   const backupDir = typeof env.BACKUP_DIR === 'string' && env.BACKUP_DIR.trim()
@@ -104,6 +110,8 @@ export function loadConfig(env = process.env) {
     adminToken,
     adminUsername,
     adminPassword,
+    keyVaultSecret,
+    keyVaultPreviousSecret,
     routerApiKey,
     routerOrigin: upstreamOrigin(env.ROUTER_BASE_URL ?? 'http://127.0.0.1:20128'),
     databasePath,
@@ -114,7 +122,7 @@ export function loadConfig(env = process.env) {
     upstreamTimeoutMs: integer(env.UPSTREAM_TIMEOUT_MS ?? '600000', 'UPSTREAM_TIMEOUT_MS', 1000, 600_000),
     maxBodyBytes: integer(env.MAX_BODY_BYTES ?? '16777216', 'MAX_BODY_BYTES', 1024, 52_428_800),
     defaultUserQuotaMicros: integer(
-      env.DEFAULT_USER_QUOTA_MICROS ?? '1000000',
+      env.DEFAULT_USER_QUOTA_MICROS ?? '0',
       'DEFAULT_USER_QUOTA_MICROS',
       0,
       Number.MAX_SAFE_INTEGER,
