@@ -758,3 +758,109 @@ test('hung upstream error body socket is destroyed immediately and client discon
   ]);
   assert.equal(stallClosedFast, true);
 });
+
+test('GET /admin/v1/vault/status verifies 100% primary decryptability and flags undecryptable records', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-status-'));
+  const dbPath = join(dir, 'vault.sqlite');
+  let store = createStore(dbPath, { encryptionSecret: 'vault-v1-secret-0123456789' });
+  const k1 = store.createKey({ name: 'K1', quotaMicros: 1000, models: null });
+  store.close();
+
+  // Inject a key encrypted with an unknown secret directly into SQLite to simulate an undecryptable legacy record
+  const storeUnknown = createStore(dbPath, { encryptionSecret: 'vault-unknown-secret-999999' });
+  storeUnknown.createKey({ name: 'KUnknown', quotaMicros: 1000, models: null });
+  storeUnknown.close();
+
+  // Reopen with v2 + previous v1: K1 auto-reencrypts to v2, KUnknown remains undecryptable -> readyToDropPrevious MUST be false!
+  store = createStore(dbPath, {
+    encryptionSecret: 'vault-v2-secret-abcdefghij',
+    previousEncryptionSecret: 'vault-v1-secret-0123456789',
+  });
+  const gateway = createGateway({
+    config: {
+      adminToken, routerApiKey, routerOrigin: 'http://127.0.0.1:1', upstreamTimeoutMs: 5_000, maxBodyBytes: 65_536,
+      keyVaultUsingAdminTokenFallback: false,
+      models: new Map(),
+    },
+    store,
+  });
+  const origin = await listen(gateway);
+  t.after(async () => {
+    await new Promise((r) => gateway.close(r));
+    store.close();
+    for (const filename of readdirSync(dir)) rmSync(join(dir, filename));
+    rmdirSync(dir);
+  });
+
+  // Unauthenticated access blocked
+  assert.equal((await fetch(`${origin}/admin/v1/vault/status`)).status, 401);
+
+  const res = await fetch(`${origin}/admin/v1/vault/status`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.usingAdminTokenFallback, false);
+  assert.equal(body.totalEncrypted, 2);
+  assert.equal(body.primaryDecryptable, 1);
+  assert.equal(body.previousDecryptable, 0);
+  assert.equal(body.undecryptable, 1);
+  assert.equal(body.readyToDropPrevious, false);
+  assert.equal(store.revealKeySecret(k1.id), k1.key);
+});
+
+test('O(depth) prompt analyzer short-circuits massive JSON arrays/nesting and zero-balance keys reject before body read', async (t) => {
+  let upstreamCalls = 0;
+  const upstream = createServer((_req, res) => {
+    upstreamCalls += 1;
+    respond(res, { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
+  });
+  const routerOrigin = await listen(upstream);
+  const store = createStore(':memory:');
+  const gateway = createGateway({
+    config: {
+      adminToken, routerApiKey, routerOrigin, upstreamTimeoutMs: 5_000, maxBodyBytes: 2_000_000,
+      models: new Map([[model, { id: model, inputMicrosPerMillion: 2_000_000, outputMicrosPerMillion: 3_000_000, maxInputTokens: 2000, maxOutputTokens: 100 }]]),
+    },
+    store,
+  });
+  const origin = await listen(gateway);
+  t.after(async () => {
+    await Promise.all([gateway, upstream].map((s) => new Promise((r) => s.close(r))));
+    await gateway.waitForRequests();
+    store.close();
+  });
+
+  const zeroKey = store.createKey({ name: 'Zero', quotaMicros: 0, models: null });
+  const richKey = store.createKey({ name: 'Rich', quotaMicros: 10_000_000, models: null });
+
+  // 1. Zero-balance key is rejected with 429 BEFORE body size check / JSON parsing / traversal
+  const zeroRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${zeroKey.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], pad: new Array(100_000).fill(0) }),
+  });
+  assert.equal(zeroRes.status, 429);
+  assert.equal((await zeroRes.json()).error.code, 'quota_exceeded');
+
+  // 2. Massive JSON array (100,000 elements) short-circuits in O(1)/O(depth) with 400 context_length_exceeded
+  const hugeArrRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], extra: new Array(100_000).fill(0) }),
+  });
+  assert.equal(hugeArrRes.status, 400);
+  assert.equal((await hugeArrRes.json()).error.code, 'context_length_exceeded');
+
+  // 3. Deeply nested JSON (200 levels > MAX_PROMPT_TRAVERSAL_DEPTH 128) is rejected cleanly with 400
+  let deep = 'leaf';
+  for (let i = 0; i < 200; i += 1) deep = [deep];
+  const deepRes = await fetch(`${origin}${chat}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${richKey.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], deep }),
+  });
+  assert.equal(deepRes.status, 400);
+  assert.equal((await deepRes.json()).error.code, 'context_length_exceeded');
+  assert.equal(upstreamCalls, 0);
+});

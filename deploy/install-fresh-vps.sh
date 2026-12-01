@@ -128,6 +128,8 @@ MAX_KEYS_PER_USER=5
 SESSION_TTL_HOURS=168
 UPSTREAM_TIMEOUT_MS=600000
 MAX_BODY_BYTES=16777216
+# Chi tin CF-Connecting-IP khi chay sau Cloudflare Tunnel (dat false neu dung proxy cuc bo khac)
+TRUST_CF_CONNECTING_IP=true
 EOF
   chmod 600 /opt/9router-gateway/.env
 else

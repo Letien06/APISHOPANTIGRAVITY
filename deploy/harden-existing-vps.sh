@@ -3,12 +3,14 @@ set -euo pipefail
 
 # ==============================================================================
 # TienCoder API - Safe In-Place Hardening for Existing Running VPS
-# Idempotent, zero data loss:
-#   1. Binds Caddy :20130 to 127.0.0.1 if still listening on all interfaces
-#   2. Provisions an independent KEY_VAULT_SECRET and re-encrypts legacy secrets
-#      automatically on gateway restart (without losing any copyable API key)
+# Idempotent, atomic .env updates, zero key-loss verification:
+#   1. Binds Caddy :20130 to 127.0.0.1 and VERIFIES the live TCP listener
+#   2. Verifies the running gateway image supports /admin/v1/vault/status BEFORE
+#      rotating KEY_VAULT_SECRET; writes KEY_VAULT_SECRET + KEY_VAULT_PREVIOUS_SECRET
+#      atomically in a single file replacement, verifies 100% of encrypted keys
+#      decrypt with the new primary key, and ONLY THEN removes the previous secret
 #   3. Sets DEFAULT_USER_QUOTA_MICROS=0 when INVITE_CODE is unset (use
-#      --keep-signup-quota to opt out)
+#      --keep-signup-quota to opt out), parsing .env with Compose quote semantics
 #   4. Optionally rotates shared WEB_PASSWORD with --rotate-web-password
 # ==============================================================================
 
@@ -31,28 +33,161 @@ for arg in "$@"; do
   esac
 done
 
-upsert_env() {
-  local file="$1" key="$2" value="$3"
-  local tmp
-  tmp="$(mktemp)"
-  chmod 600 "$tmp"
-  if [[ -f "$file" ]]; then
-    grep -vE "^${key}=" "$file" > "$tmp" || true
-  fi
-  printf '%s=%s\n' "$key" "$value" >> "$tmp"
-  mv -f "$tmp" "$file"
-  chmod 600 "$file"
-}
-
-remove_env() {
+# Docker Compose-compatible .env reader (last assignment wins, handles quotes, spaces, inline comments, CRLF)
+read_env_value() {
   local file="$1" key="$2"
   [[ -f "$file" ]] || return 0
-  local tmp
-  tmp="$(mktemp)"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" "$key" <<'PYEOF'
+import re, sys
+path, target = sys.argv[1], sys.argv[2]
+val = ""
+with open(path, "r", encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$', line)
+        if not m or m.group(1) != target:
+            continue
+        rhs = m.group(2).strip()
+        if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
+            q = rhs[0]
+            rhs = rhs[1:-1]
+            if q == '"':
+                rhs = rhs.replace('\\"', '"').replace('\\\\', '\\')
+        else:
+            rhs = re.sub(r'\s+#.*$', '', rhs).strip()
+        val = rhs
+sys.stdout.write(val)
+PYEOF
+  else
+    local line rhs last=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      [[ -z "$line" || "$line" == \#* ]] && continue
+      if [[ "$line" == export\ * ]]; then
+        line="${line#export }"
+        line="${line#"${line%%[![:space:]]*}"}"
+      fi
+      if [[ "$line" =~ ^${key}[[:space:]]*=(.*)$ ]]; then
+        rhs="${BASH_REMATCH[1]}"
+        rhs="${rhs#"${rhs%%[![:space:]]*}"}"
+        rhs="${rhs%"${rhs##*[![:space:]]}"}"
+        if [[ "$rhs" == \"*\" && ${#rhs} -ge 2 ]]; then
+          rhs="${rhs:1:${#rhs}-2}"
+        elif [[ "$rhs" == \'*\' && ${#rhs} -ge 2 ]]; then
+          rhs="${rhs:1:${#rhs}-2}"
+        else
+          rhs="${rhs%%[[:space:]]#*}"
+          rhs="${rhs%"${rhs##*[![:space:]]}"}"
+        fi
+        last="$rhs"
+      fi
+    done < "$file"
+    printf '%s' "$last"
+  fi
+}
+
+# Atomically applies multiple KEY=VALUE updates and/or !KEY removals in ONE temp file + single mv
+apply_env_changes_atomic() {
+  local file="$1"
+  shift
+  local dir tmp
+  dir="$(dirname -- "$file")"
+  tmp="$(mktemp "${dir}/.env.harden.XXXXXX")"
   chmod 600 "$tmp"
-  grep -vE "^${key}=" "$file" > "$tmp" || true
-  mv -f "$tmp" "$file"
-  chmod 600 "$file"
+  trap 'rm -f -- "$tmp"' RETURN
+
+  local -a remove_keys=()
+  local -a set_pairs=()
+  local spec k
+  for spec in "$@"; do
+    if [[ "$spec" == !* ]]; then
+      remove_keys+=("${spec#!}")
+    else
+      k="${spec%%=*}"
+      remove_keys+=("$k")
+      set_pairs+=("$spec")
+    fi
+  done
+
+  if [[ -f "$file" ]]; then
+    local line trimmed drop key_check
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      trimmed="${line#"${line%%[![:space:]]*}"}"
+      if [[ "$trimmed" == export\ * ]]; then
+        trimmed="${trimmed#export }"
+        trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+      fi
+      drop=0
+      for key_check in "${remove_keys[@]}"; do
+        if [[ "$trimmed" =~ ^${key_check}[[:space:]]*= ]]; then
+          drop=1
+          break
+        fi
+      done
+      if [[ "$drop" -eq 0 ]]; then
+        printf '%s\n' "$line" >> "$tmp"
+      fi
+    done < "$file"
+  fi
+
+  for spec in "${set_pairs[@]}"; do
+    printf '%s\n' "$spec" >> "$tmp"
+  done
+
+  chmod 600 "$tmp"
+  mv -f -- "$tmp" "$file"
+  trap - RETURN
+}
+
+verify_caddy_loopback() {
+  local listeners=""
+  local attempt
+  for attempt in $(seq 1 10); do
+    if command -v ss >/dev/null 2>&1; then
+      listeners="$(ss -H -ltn '( sport = :20130 )' 2>/dev/null | awk '{print $4}' || true)"
+    elif command -v netstat >/dev/null 2>&1; then
+      listeners="$(netstat -ltn 2>/dev/null | awk '$4 ~ /:20130$/ {print $4}' || true)"
+    else
+      echo "  [LOI] Khong co lenh ss hoac netstat de xac minh dia chi lang nghe cua cong 20130." >&2
+      return 1
+    fi
+    if [[ -n "$listeners" ]]; then
+      break
+    fi
+    sleep 1
+  done
+
+  if [[ -z "$listeners" ]]; then
+    echo "  [LOI] Khong thay tien trinh nao lang nghe cong 20130 sau khi khoi dong lai 9router-admin-proxy." >&2
+    return 1
+  fi
+
+  local addr has_loopback=0
+  while IFS= read -r addr; do
+    [[ -z "$addr" ]] && continue
+    case "$addr" in
+      127.0.0.1:20130|"[::1]:20130"|"::1:20130")
+        has_loopback=1
+        ;;
+      *)
+        echo "  [LOI] Cong 20130 van dang mo tren giao dien khong phai loopback: ${addr}" >&2
+        return 1
+        ;;
+    esac
+  done <<< "$listeners"
+
+  if [[ "$has_loopback" -ne 1 ]]; then
+    echo "  [LOI] Khong xac nhan duoc 127.0.0.1:20130 dang lang nghe." >&2
+    return 1
+  fi
+  return 0
 }
 
 wait_gateway_healthy() {
@@ -69,85 +204,175 @@ wait_gateway_healthy() {
   return 1
 }
 
+fetch_vault_status() {
+  local token="$1"
+  local tmp_body code
+  tmp_body="$(mktemp)"
+  chmod 600 "$tmp_body"
+  code="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | \
+    curl --config - --silent --max-time 8 -o "$tmp_body" -w '%{http_code}' http://127.0.0.1:20129/admin/v1/vault/status || true)"
+  VAULT_HTTP_CODE="$code"
+  VAULT_BODY="$(cat "$tmp_body" 2>/dev/null || true)"
+  rm -f -- "$tmp_body"
+}
+
+check_vault_ready_to_drop_previous() {
+  local json_body="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_body" <<'PYEOF'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception as exc:
+    print(f"Phan hoi vault/status khong hop le: {exc}", file=sys.stderr)
+    sys.exit(1)
+ok = (
+    d.get("usingAdminTokenFallback") is False
+    and d.get("readyToDropPrevious") is True
+    and d.get("previousDecryptable") == 0
+    and d.get("undecryptable") == 0
+    and isinstance(d.get("totalEncrypted"), int)
+    and d.get("primaryDecryptable") == d.get("totalEncrypted")
+)
+print(
+    f"totalEncrypted={d.get('totalEncrypted')} primaryDecryptable={d.get('primaryDecryptable')} "
+    f"previousDecryptable={d.get('previousDecryptable')} undecryptable={d.get('undecryptable')} "
+    f"usingAdminTokenFallback={d.get('usingAdminTokenFallback')}"
+)
+sys.exit(0 if ok else 1)
+PYEOF
+  else
+    node -e '
+      const d = JSON.parse(process.argv[1]);
+      const ok = d.usingAdminTokenFallback === false
+        && d.readyToDropPrevious === true
+        && d.previousDecryptable === 0
+        && d.undecryptable === 0
+        && Number.isInteger(d.totalEncrypted)
+        && d.primaryDecryptable === d.totalEncrypted;
+      console.log(`totalEncrypted=${d.totalEncrypted} primaryDecryptable=${d.primaryDecryptable} previousDecryptable=${d.previousDecryptable} undecryptable=${d.undecryptable} usingAdminTokenFallback=${d.usingAdminTokenFallback}`);
+      process.exit(ok ? 0 : 1);
+    ' "$json_body"
+  fi
+}
+
 echo "=== [1/4] Kiem tra & khoa Caddy Admin Proxy ve 127.0.0.1:20130 ==="
 if [[ -f /opt/9router-admin/Caddyfile ]]; then
   if grep -qE '^[[:space:]]*:20130[[:space:]]*\{' /opt/9router-admin/Caddyfile \
     && ! grep -qE '^[[:space:]]*bind[[:space:]]+127\.0\.0\.1' /opt/9router-admin/Caddyfile; then
     cp -p /opt/9router-admin/Caddyfile /opt/9router-admin/Caddyfile.pre-harden.bak
     sed -i -E 's/^([[:space:]]*:20130[[:space:]]*\{)$/\1\n  bind 127.0.0.1/' /opt/9router-admin/Caddyfile
-    if docker container inspect 9router-admin-proxy >/dev/null 2>&1; then
-      docker restart 9router-admin-proxy >/dev/null
+    if ! docker container inspect 9router-admin-proxy >/dev/null 2>&1; then
+      echo "  [LOI] Khong tim thay container 9router-admin-proxy de khoi dong lai." >&2
+      exit 1
     fi
-    echo "  [OK] Da them 'bind 127.0.0.1' va khoi dong lai 9router-admin-proxy."
+    docker restart 9router-admin-proxy >/dev/null
+  fi
+  if docker container inspect 9router-admin-proxy >/dev/null 2>&1; then
+    verify_caddy_loopback
+    echo "  [OK] Da xac minh cong 20130 chi lang nghe tren 127.0.0.1 (khong mo ra ngoai)."
   else
-    echo "  [OK] Caddyfile da duoc bind 127.0.0.1 hoac dung cau hinh rieng."
+    echo "  [BO QUA] Container 9router-admin-proxy khong ton tai."
   fi
 else
   echo "  [BO QUA] Khong tim thay /opt/9router-admin/Caddyfile."
 fi
 
 GW_ENV="/opt/9router-gateway/.env"
-NEEDS_GW_RESTART=0
-ROTATED_VAULT=0
-
-echo "=== [2/4] Kiem tra & tach KEY_VAULT_SECRET doc lap voi ADMIN_TOKEN ==="
+echo "=== [2/4] Kiem tra phien ban Gateway & tach KEY_VAULT_SECRET an toan ==="
 if [[ -f "$GW_ENV" ]]; then
   cp -p "$GW_ENV" "${GW_ENV}.pre-harden.bak"
   chmod 600 "${GW_ENV}.pre-harden.bak"
 
-  current_vault=$(sed -n 's/^KEY_VAULT_SECRET=//p' "$GW_ENV" | head -n 1 | tr -d '\r')
-  current_admin_token=$(sed -n 's/^ADMIN_TOKEN=//p' "$GW_ENV" | head -n 1 | tr -d '\r')
-  if [[ -z "$current_vault" && -n "$current_admin_token" ]]; then
+  current_vault="$(read_env_value "$GW_ENV" "KEY_VAULT_SECRET")"
+  current_prev_vault="$(read_env_value "$GW_ENV" "KEY_VAULT_PREVIOUS_SECRET")"
+  current_admin_token="$(read_env_value "$GW_ENV" "ADMIN_TOKEN")"
+  current_quota="$(read_env_value "$GW_ENV" "DEFAULT_USER_QUOTA_MICROS")"
+  current_invite="$(read_env_value "$GW_ENV" "INVITE_CODE")"
+
+  declare -a env_updates=()
+  WANT_VAULT_VERIFY_DROP=0
+
+  if [[ -z "$current_vault" || -n "$current_prev_vault" ]]; then
+    if [[ -z "$current_admin_token" ]]; then
+      echo "  [LOI] Khong doc duoc ADMIN_TOKEN tu $GW_ENV de xac minh /admin/v1/vault/status." >&2
+      exit 1
+    fi
+    fetch_vault_status "$current_admin_token"
+    if [[ "$VAULT_HTTP_CODE" != "200" ]]; then
+      echo "  [LOI] Gateway hien tai tra HTTP ${VAULT_HTTP_CODE:-000} cho /admin/v1/vault/status (image cu chua ho tro tu ma hoa lai Vault)." >&2
+      echo "        Hay chay 'deploy-web' truoc roi chay lai script nay. Chua thay doi $GW_ENV." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ -z "$current_vault" ]]; then
     new_vault="$(openssl rand -hex 32)"
-    upsert_env "$GW_ENV" "KEY_VAULT_SECRET" "$new_vault"
-    upsert_env "$GW_ENV" "KEY_VAULT_PREVIOUS_SECRET" "$current_admin_token"
+    env_updates+=("KEY_VAULT_SECRET=${new_vault}" "KEY_VAULT_PREVIOUS_SECRET=${current_admin_token}")
     unset new_vault
-    NEEDS_GW_RESTART=1
-    ROTATED_VAULT=1
-    echo "  [OK] Da tao KEY_VAULT_SECRET moi va gan tam KEY_VAULT_PREVIOUS_SECRET de tu ma hoa lai SQLite."
+    WANT_VAULT_VERIFY_DROP=1
+    echo "  [INFO] Se ghi dong thoi KEY_VAULT_SECRET moi va KEY_VAULT_PREVIOUS_SECRET (atomic) de ma hoa lai SQLite."
+  elif [[ -n "$current_prev_vault" ]]; then
+    WANT_VAULT_VERIFY_DROP=1
+    echo "  [INFO] Phat hien KEY_VAULT_PREVIOUS_SECRET con ton tai — se xac minh truoc khi go bo."
   else
-    echo "  [OK] KEY_VAULT_SECRET da ton tai."
+    echo "  [OK] KEY_VAULT_SECRET doc lap da duoc cau hinh."
   fi
 
   echo "=== [3/4] Kiem tra quota dang ky cong khai (chong farm tai khoan ao) ==="
-  current_quota=$(sed -n 's/^DEFAULT_USER_QUOTA_MICROS=//p' "$GW_ENV" | head -n 1 | tr -d '\r')
-  current_invite=$(sed -n 's/^INVITE_CODE=//p' "$GW_ENV" | head -n 1 | tr -d '\r')
   if [[ "$KEEP_SIGNUP_QUOTA" -eq 0 && -n "$current_quota" && "$current_quota" =~ ^[0-9]+$ && "$current_quota" -gt 0 && -z "$current_invite" ]]; then
-    upsert_env "$GW_ENV" "DEFAULT_USER_QUOTA_MICROS" "0"
-    NEEDS_GW_RESTART=1
-    echo "  [OK] Da chuyen DEFAULT_USER_QUOTA_MICROS tu ${current_quota} ve 0 (tai khoan moi nap bang Giftcode hoac Admin)."
+    env_updates+=("DEFAULT_USER_QUOTA_MICROS=0")
+    echo "  [INFO] Se chuyen DEFAULT_USER_QUOTA_MICROS tu ${current_quota} ve 0."
   else
     echo "  [OK] Quota dang ky cong khai da an toan (DEFAULT_USER_QUOTA_MICROS=${current_quota:-0}, INVITE_CODE=$( [[ -n "$current_invite" ]] && echo 'set' || echo 'unset' ))."
   fi
-  unset current_vault current_admin_token current_quota current_invite
-else
-  echo "  [BO QUA] Khong tim thay $GW_ENV."
-fi
 
-if [[ "$NEEDS_GW_RESTART" -eq 1 ]]; then
-  echo "  -> Dang khoi dong lai Gateway de ap dung cau hinh & ma hoa lai Vault..."
-  (cd /opt/9router-gateway && docker compose up -d --force-recreate)
-  wait_gateway_healthy
-  if [[ "$ROTATED_VAULT" -eq 1 ]]; then
-    # Startup createStore() already re-encrypted all legacy keys onto KEY_VAULT_SECRET inside a SQLite transaction.
-    remove_env "$GW_ENV" "KEY_VAULT_PREVIOUS_SECRET"
+  if (( ${#env_updates[@]} > 0 )); then
+    apply_env_changes_atomic "$GW_ENV" "${env_updates[@]}"
+    echo "  -> Dang khoi dong lai Gateway voi cau hinh .env moi..."
     (cd /opt/9router-gateway && docker compose up -d --force-recreate)
     wait_gateway_healthy
-    echo "  [OK] Da ma hoa lai toan bo API key sang KEY_VAULT_SECRET va go bo KEY_VAULT_PREVIOUS_SECRET."
   fi
+
+  if [[ "$WANT_VAULT_VERIFY_DROP" -eq 1 ]]; then
+    fetch_vault_status "$current_admin_token"
+    if [[ "$VAULT_HTTP_CODE" != "200" ]]; then
+      echo "  [LOI] Khong doc duoc /admin/v1/vault/status sau khoi dong lai (HTTP ${VAULT_HTTP_CODE:-000}). Giu nguyen KEY_VAULT_PREVIOUS_SECRET de tranh mat key." >&2
+      exit 1
+    fi
+    if ! vault_summary="$(check_vault_ready_to_drop_previous "$VAULT_BODY")"; then
+      echo "  [LOI] Chua the bo KEY_VAULT_PREVIOUS_SECRET vi con ban ghi chua chuyen doi sang khoa moi:" >&2
+      echo "        $vault_summary" >&2
+      exit 1
+    fi
+    echo "  [OK] Xac minh Vault thanh cong truoc khi go khoa cu: $vault_summary"
+    apply_env_changes_atomic "$GW_ENV" "!KEY_VAULT_PREVIOUS_SECRET"
+    (cd /opt/9router-gateway && docker compose up -d --force-recreate)
+    wait_gateway_healthy
+
+    fetch_vault_status "$current_admin_token"
+    if [[ "$VAULT_HTTP_CODE" != "200" ]] || ! final_summary="$(check_vault_ready_to_drop_previous "$VAULT_BODY")"; then
+      echo "  [LOI] Xac minh Vault sau khi go KEY_VAULT_PREVIOUS_SECRET that bai! Kiem tra ban sao luu ${GW_ENV}.pre-harden.bak." >&2
+      exit 1
+    fi
+    echo "  [OK] Da go KEY_VAULT_PREVIOUS_SECRET va xac minh 100% key giai ma bang khoa moi: $final_summary"
+  fi
+  unset current_vault current_prev_vault current_admin_token current_quota current_invite
+else
+  echo "  [BO QUA] Khong tim thay $GW_ENV."
 fi
 
 echo "=== [4/4] Kiem tra tach biet mat khau ADMIN_PASSWORD va WEB_PASSWORD ==="
 AG_ENV="/opt/antigravity-manager/.env"
 if [[ -f "$GW_ENV" && -f "$AG_ENV" ]]; then
-  gw_admin_pw=$(sed -n 's/^ADMIN_PASSWORD=//p' "$GW_ENV" | head -n 1 | tr -d '\r')
-  web_pw=$(sed -n 's/^WEB_PASSWORD=//p' "$AG_ENV" | head -n 1 | tr -d '\r')
+  gw_admin_pw="$(read_env_value "$GW_ENV" "ADMIN_PASSWORD")"
+  web_pw="$(read_env_value "$AG_ENV" "WEB_PASSWORD")"
   if [[ -n "$gw_admin_pw" && -n "$web_pw" && "$gw_admin_pw" == "$web_pw" ]]; then
     if [[ "$ROTATE_WEB_PASSWORD" -eq 1 ]]; then
       cp -p "$AG_ENV" "${AG_ENV}.pre-harden.bak"
       chmod 600 "${AG_ENV}.pre-harden.bak"
       new_web_pw="$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9@#%!' | head -c 16)"
-      upsert_env "$AG_ENV" "WEB_PASSWORD" "$new_web_pw"
+      apply_env_changes_atomic "$AG_ENV" "WEB_PASSWORD=${new_web_pw}"
       unset new_web_pw
       (cd /opt/antigravity-manager && docker compose up -d --force-recreate)
       echo "  [OK] Da tao WEB_PASSWORD rieng trong $AG_ENV va khoi dong lai antigravity-manager."

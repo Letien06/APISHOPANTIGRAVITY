@@ -513,26 +513,72 @@ const OPAQUE_MEDIA_TYPES = new Set([
   'input_file', 'file', 'document', 'video', 'video_url',
 ]);
 
-function analyzePromptInput(body) {
+const MAX_PROMPT_TRAVERSAL_DEPTH = 128;
+
+function analyzePromptInput(body, maxInputTokens) {
   let rawBytes = 0;
   let containerCount = 0;
+  let visitedNodes = 0;
   let verifiable = true;
-  const stack = [];
-  for (const [k, v] of Object.entries(body)) {
-    if (OPAQUE_REFERENCE_KEYS.has(k) && v !== null && v !== undefined && v !== '' && v !== false) {
-      verifiable = false;
-      continue;
-    }
-    if (NON_PROMPT_BODY_KEYS.has(k)) continue;
-    stack.push([k, v, false]);
-  }
+  const maxNodes = Math.max(maxInputTokens * 2, 2048);
+
+  const exceeded = () => ({
+    rawTokens: maxInputTokens + 1,
+    budgetedTokens: maxInputTokens + 1,
+    verifiable,
+    exceededMaxInput: true,
+  });
+
+  // O(depth) cursor stack: never allocates per-element stack entries for large arrays/objects
+  // and short-circuits immediately when rawBytes > maxInputTokens or node/depth limits are exceeded.
+  const rootKeys = Object.keys(body);
+  if (rootKeys.length > maxNodes) return exceeded();
+  const stack = [{ kind: 'object', value: body, keys: rootKeys, index: 0, isRoot: true }];
+
   while (stack.length > 0) {
-    const [key, value, countKey] = stack.pop();
+    const frame = stack[stack.length - 1];
+    let key;
+    let value;
+    let countKey;
+
+    if (frame.kind === 'array') {
+      if (frame.index >= frame.value.length) {
+        stack.pop();
+        continue;
+      }
+      key = '';
+      value = frame.value[frame.index];
+      frame.index += 1;
+      countKey = false;
+    } else {
+      if (frame.index >= frame.keys.length) {
+        stack.pop();
+        continue;
+      }
+      key = frame.keys[frame.index];
+      frame.index += 1;
+      value = frame.value[key];
+      if (frame.isRoot) {
+        if (OPAQUE_REFERENCE_KEYS.has(key) && value !== null && value !== undefined && value !== '' && value !== false) {
+          verifiable = false;
+          continue;
+        }
+        if (NON_PROMPT_BODY_KEYS.has(key)) continue;
+        countKey = false;
+      } else {
+        countKey = true;
+      }
+    }
+
+    visitedNodes += 1;
+    if (visitedNodes > maxNodes) return exceeded();
     if (value === null || value === undefined) continue;
+
     if (OPAQUE_REFERENCE_KEYS.has(key) && value !== '' && value !== false) {
       verifiable = false;
       continue;
     }
+
     if (typeof value === 'string') {
       if (countKey && !STANDARD_ENVELOPE_KEYS.has(key)) {
         rawBytes += Buffer.byteLength(key, 'utf8');
@@ -540,46 +586,50 @@ function analyzePromptInput(body) {
       if (/^data:/i.test(value)) {
         verifiable = false;
         rawBytes += 3200;
-        continue;
-      }
-      if ((key === 'url' || key === 'image_url') && /^https?:\/\//i.test(value)) {
+      } else if ((key === 'url' || key === 'image_url') && /^https?:\/\//i.test(value)) {
         verifiable = false;
         rawBytes += 3200;
-        continue;
+      } else {
+        // Byte-level BPE upper bound: every UTF-8 byte maps to at most 1 token in cl100k/o200k/Claude/Gemini tokenizers.
+        rawBytes += Buffer.byteLength(value, 'utf8');
       }
-      // Byte-level BPE upper bound: every UTF-8 byte maps to at most 1 token in cl100k/o200k/Claude/Gemini tokenizers.
-      rawBytes += Buffer.byteLength(value, 'utf8');
+      if (rawBytes > maxInputTokens) return exceeded();
       continue;
     }
+
     if (typeof value === 'number' || typeof value === 'boolean') {
       if (countKey && !STANDARD_ENVELOPE_KEYS.has(key)) {
         rawBytes += Buffer.byteLength(key, 'utf8');
       }
       rawBytes += String(value).length;
+      if (rawBytes > maxInputTokens) return exceeded();
       continue;
     }
+
     if (Array.isArray(value)) {
+      if (value.length > maxNodes || stack.length >= MAX_PROMPT_TRAVERSAL_DEPTH) return exceeded();
       containerCount += 1;
-      for (let i = value.length - 1; i >= 0; i -= 1) {
-        stack.push(['', value[i], false]);
-      }
+      stack.push({ kind: 'array', value, index: 0 });
       continue;
     }
+
     if (typeof value === 'object') {
+      if (stack.length >= MAX_PROMPT_TRAVERSAL_DEPTH) return exceeded();
       containerCount += 1;
       if (typeof value.type === 'string' && OPAQUE_MEDIA_TYPES.has(value.type.toLowerCase())) {
         verifiable = false;
       }
-      for (const [k, v] of Object.entries(value)) {
-        stack.push([k, v, true]);
-      }
+      const keys = Object.keys(value);
+      if (keys.length > maxNodes) return exceeded();
+      stack.push({ kind: 'object', value, keys, index: 0, isRoot: false });
     }
   }
+
   // rawTokens is the strict payload byte bound enforced against model.maxInputTokens;
   // budgetedTokens adds generous chat-template framing overhead for partial-wallet reservations.
   const rawTokens = Math.max(1, rawBytes);
   const budgetedTokens = rawTokens + 32 + containerCount * 8;
-  return { rawTokens, budgetedTokens, verifiable };
+  return { rawTokens, budgetedTokens, verifiable, exceededMaxInput: false };
 }
 
 function inferenceBudget(body, endpoint, model) {
@@ -1033,6 +1083,13 @@ export function createGateway({ config, store }) {
       res.setHeader('set-cookie', sessionCookieHeader(req, '', 0, ADMIN_SESSION_COOKIE));
       return json(res, 200, { ok: true });
     }
+    if (url.pathname === '/admin/v1/vault/status' && req.method === 'GET') {
+      return json(res, 200, {
+        usingAdminTokenFallback: Boolean(config.keyVaultUsingAdminTokenFallback),
+        ...store.getVaultStatus(),
+        migrationSummary: store.migrationSummary ?? { legacyKeysHardened: 0, vaultKeysReencrypted: 0 },
+      });
+    }
     if (url.pathname === '/admin/v1/models' && req.method === 'GET') {
       return json(res, 200, { items: [...config.models.values()] });
     }
@@ -1200,13 +1257,18 @@ export function createGateway({ config, store }) {
   }
 
   async function inference(req, res, key, endpoint, requestId) {
+    // Reject zero-balance keys before buffering/parsing large inference bodies or traversing JSON prompts.
+    if (key.remainingMicros <= 0) {
+      res.setHeader('connection', 'close');
+      throw keyError('quota_exceeded');
+    }
     const body = await readObject(req, config.maxBodyBytes);
     const model = config.models.get(body.model);
     if (!model) throw new HttpError(404, 'model_not_found', 'Use a model ID listed at /v1/models.');
     if (key.models !== null && !key.models.includes(body.model)) throw keyError('model_forbidden');
     const budget = inferenceBudget(body, endpoint, model);
-    const prompt = analyzePromptInput(body);
-    if (prompt.rawTokens > model.maxInputTokens) {
+    const prompt = analyzePromptInput(body, model.maxInputTokens);
+    if (prompt.exceededMaxInput || prompt.rawTokens > model.maxInputTokens) {
       throw new HttpError(
         400,
         'context_length_exceeded',

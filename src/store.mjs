@@ -603,6 +603,30 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
       })
     }
 
+    function getVaultStatus() {
+      const rows = db.prepare('SELECT encrypted_secret FROM gateway_keys WHERE encrypted_secret IS NOT NULL').all()
+      let primaryDecryptable = 0
+      let previousDecryptable = 0
+      let undecryptable = 0
+      for (const row of rows) {
+        if (decryptSecret(row.encrypted_secret, vaultKey) !== null) {
+          primaryDecryptable += 1
+        } else if (previousVaultKey && decryptSecret(row.encrypted_secret, previousVaultKey) !== null) {
+          previousDecryptable += 1
+        } else {
+          undecryptable += 1
+        }
+      }
+      return {
+        totalEncrypted: rows.length,
+        primaryDecryptable,
+        previousDecryptable,
+        undecryptable,
+        hasPreviousSecret: Boolean(previousVaultKey),
+        readyToDropPrevious: previousDecryptable === 0 && undecryptable === 0,
+      }
+    }
+
     recoverBeforeRead()
     const vaultRotation = rotateVaultSecrets()
 
@@ -612,6 +636,7 @@ export function createStore(databasePath, { encryptionSecret = null, previousEnc
         vaultKeysReencrypted: vaultRotation.reencrypted,
       },
       rotateVaultSecrets,
+      getVaultStatus,
       close() {
         db.close()
       },
